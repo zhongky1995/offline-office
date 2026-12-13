@@ -4,6 +4,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 final class Workspace: ObservableObject {
+    static let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "coffice"
+
     enum Editor {
         case workbook(Workbook)
         case presentation(Presentation)
@@ -476,7 +478,7 @@ final class Workspace: ObservableObject {
         fileChanged = false
         revision += 1
         window?.representedURL = target
-        window?.title = target?.lastPathComponent ?? "本地文档"
+        window?.title = target?.lastPathComponent ?? Workspace.appName
         reflectState()
     }
 

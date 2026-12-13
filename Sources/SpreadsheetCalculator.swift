@@ -19,7 +19,7 @@ final class SpreadsheetCalculation: Operation, @unchecked Sendable {
 final class SpreadsheetCalculator {
     private let queue: OperationQueue = {
         let queue = OperationQueue()
-        queue.name = "本地文档 Excel 重算"
+        queue.name = "coffice Excel 重算"
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .userInitiated
         return queue

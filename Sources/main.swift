@@ -9,10 +9,10 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         let menu = NSMenu()
         let app = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于本地文档", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "关于 \(Workspace.appName)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏本地文档", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "退出本地文档", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "隐藏 \(Workspace.appName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "退出 \(Workspace.appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         app.submenu = appMenu
         menu.addItem(app)
 
@@ -67,7 +67,7 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.contentView = NSHostingView(rootView: WorkspaceView(workspace: workspace))
-        window.title = workspace.url?.lastPathComponent ?? "本地文档"
+        window.title = workspace.url?.lastPathComponent ?? Workspace.appName
         window.contentMinSize = NSSize(width: 800, height: 500)
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false

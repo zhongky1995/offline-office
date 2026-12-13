@@ -57,7 +57,7 @@ struct WorkspaceView: View {
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 7) {
-                Text("本地文档").font(.system(size: 39, weight: .semibold))
+                Text(Workspace.appName).font(.system(size: 39, weight: .semibold))
                 Text("打开或拖入 Word、Excel、PowerPoint 和 PDF 文件。")
                     .font(.system(size: 15)).foregroundStyle(.secondary)
             }
