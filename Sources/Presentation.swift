@@ -62,8 +62,10 @@ final class Presentation {
     private var newMedia: [String: Data] = [:]
     private var pendingImages: [String: (id: String, mediaPath: String)] = [:]
 
-    init(_ url: URL) throws {
-        package = try OfficePackage(url)
+    convenience init(_ url: URL) throws { try self.init(package: OfficePackage(url)) }
+
+    init(package archive: OfficePackage) throws {
+        package = archive
         mainPath = try package.mainPart(type: "ppt")
         main = try package.xml(mainPath)
         let relationships = try package.relationships(for: mainPath)
@@ -100,7 +102,7 @@ final class Presentation {
     func edit(slide index: Int, run: Int, text: String) throws {
         guard !package.signed else { throw OfficeError("该演示文稿带有数字签名。") }
         guard !text.unicodeScalars.contains(where: { $0.value < 32 && $0.value != 9 }) else {
-            throw OfficeError("请逐段编辑。换行和文本框排版可在 LibreOffice 中调整。")
+            throw OfficeError("请逐段编辑，暂不支持插入换行。")
         }
         try slide(index).runs[run].node.setText(text)
         changed.insert(paths[index])
@@ -196,11 +198,19 @@ final class Presentation {
         changed.insert(path)
     }
 
-    func save() throws {
+    private var updates: [String: XMLDocument] {
         var updates = relationParts
         for path in changed { updates[path] = loaded[path]?.document }
         if orderChanged { updates[mainPath] = main }
         if let contentTypes { updates["[Content_Types].xml"] = contentTypes }
+        return updates
+    }
+
+    var previewSnapshot: OfficePackage.Snapshot {
+        package.snapshot(updating: updates.mapValues(\.xmlData).merging(newMedia) { xml, _ in xml })
+    }
+
+    func save() throws {
         try package.save(updates, binaries: newMedia)
         changed.removeAll()
         relationParts.removeAll()
@@ -331,5 +341,144 @@ final class Slide {
             }
         }
         return results
+    }
+}
+
+// Page objects are keyed by the slide-local cNvPr id, never by displayed text
+// or by the order of images in the archive. Geometry stays in DrawingML EMUs.
+extension Slide {
+    struct PageObject {
+        let id: String
+        let node: XMLElement
+        let paragraphs: [[Int]]
+        let move: Bool
+        let resize: Bool
+        let aspect: Bool
+        let transform: XMLElement?
+        let picture: Bool
+
+        var frame: [Int]? {
+            guard let origin = transform?.child("off"), let extent = transform?.child("ext"),
+                  let x = origin.attr("x").flatMap(Int.init), let y = origin.attr("y").flatMap(Int.init),
+                  let width = extent.attr("cx").flatMap(Int.init), let height = extent.attr("cy").flatMap(Int.init),
+                  width > 0, height > 0 else { return nil }
+            return [x, y, width, height]
+        }
+    }
+
+    var pageObjects: [PageObject] {
+        guard let tree = document.rootElement()?.child("cSld")?.child("spTree") else { return [] }
+        let indexes = Dictionary(uniqueKeysWithValues: runs.enumerated().map { (ObjectIdentifier($1.node), $0) })
+        var objects: [PageObject] = []
+        for node in tree.elements where node.tag == "sp" || node.tag == "pic" {
+            let picture = node.tag == "pic"
+            let nv = node.child(picture ? "nvPicPr" : "nvSpPr")
+            let transform = node.child("spPr")?.child("xfrm")
+            guard let id = nv?.child("cNvPr")?.attr("id"), UInt32(id) != nil else { continue }
+            let lock = nv?.child(picture ? "cNvPicPr" : "cNvSpPr")?.child(picture ? "picLocks" : "spLocks")
+            func locked(_ name: String) -> Bool { ["1","true","on"].contains(lock?.attr(name) ?? "0") }
+            if locked("noSelect") { continue }
+            var paragraphs: [[Int]] = []
+            if !picture, let body = node.child("txBody"), !locked("noTextEdit") {
+                for p in body.namedChildren("p") {
+                    let plain = p.elements.allSatisfy { ["pPr", "r", "endParaRPr", "extLst"].contains($0.tag) }
+                    let ids = p.namedChildren("r").compactMap { run -> Int? in
+                        guard let t = run.child("t") else { return nil }
+                        return indexes[ObjectIdentifier(t)]
+                    }
+                    paragraphs.append(plain && ids.count == p.namedChildren("r").count ? ids : [])
+                }
+            }
+            if !picture && node.child("txBody") == nil { continue }
+            let aligned = ["rot", "flipH", "flipV"].allSatisfy { ["0","false"].contains(transform?.attr($0) ?? "0") }
+            let direct = aligned && node.child("spPr") != nil &&
+                (transform != nil || nv?.child("nvPr")?.child("ph") != nil)
+            objects.append(PageObject(id: id, node: node, paragraphs: paragraphs,
+                                      move: direct && !locked("noMove"), resize: direct && !locked("noResize"),
+                                      aspect: locked("noChangeAspect"), transform: transform, picture: picture))
+        }
+        let counts = Dictionary(grouping: objects, by: \.id)
+        return objects.filter { counts[$0.id]?.count == 1 }
+    }
+
+    var canvasObjects: [[String: Any]] {
+        pageObjects.map { object in
+            var item: [String: Any] = ["id": object.id, "picture": object.picture,
+                                       "move": object.move, "resize": object.resize, "aspect": object.aspect,
+                                       "paragraphs": object.paragraphs.map { ids in
+                                           ids.map { ["index": $0, "text": runs[$0].text] as [String: Any] }
+                                       }]
+            if let frame = object.frame { item["frame"] = frame }
+            else if object.transform == nil { item["placeholder"] = true }
+            return item
+        }
+    }
+}
+
+extension Presentation {
+    func setFrame(slide index: Int, id: String, from old: [Int], to next: [Int]) throws {
+        guard !package.signed, paths.indices.contains(index), old.count == 4, next.count == 4,
+              let object = try slide(index).pageObjects.first(where: { $0.id == id }),
+              let props = object.node.child("spPr"),
+              (object.frame == old || object.transform == nil),
+              (object.move || next.prefix(2) == old.prefix(2)),
+              (object.resize || next.suffix(2) == old.suffix(2)),
+              next.allSatisfy({ (-2147483647...2147483647).contains($0) }),
+              next[2] > 0, next[3] > 0 else { throw OfficeError("该对象的位置或大小不可修改。") }
+        let transform: XMLElement
+        if let existing = object.transform {
+            transform = existing
+        } else {
+            // A layout placeholder may not have its own transform. Override
+            // this instance only, leaving the layout and master untouched.
+            let uri = "http://schemas.openxmlformats.org/drawingml/2006/main"
+            transform = XMLElement(name: "a:xfrm")
+            transform.addNamespace(XMLNode.namespace(withName: "a", stringValue: uri) as! XMLNode)
+            transform.addChild(XMLElement(name: "a:off"))
+            transform.addChild(XMLElement(name: "a:ext"))
+            props.insert(transform, before: props.elements.first)
+        }
+        guard let off = transform.child("off"), let ext = transform.child("ext") else {
+            throw OfficeError("缺少位置数据，无法调整对象。")
+        }
+        off.setAttr("x", String(next[0]))
+        off.setAttr("y", String(next[1]))
+        ext.setAttr("cx", String(next[2]))
+        ext.setAttr("cy", String(next[3]))
+        changed.insert(paths[index])
+    }
+
+    // Keep each run's properties, hyperlinks and surrounding XML intact.
+    @discardableResult
+    func type(slide index: Int, id: String, paragraph: Int, original: String,
+              range: NSRange, replacement: String) throws -> Int {
+        let invalid = OfficeError("该段落已变化，或包含特殊内容。请重新选择文字。")
+        guard !package.signed, paths.indices.contains(index) else { throw invalid }
+        let sheet = try slide(index)
+        guard let object = sheet.pageObjects.first(where: { $0.id == id }),
+              object.paragraphs.indices.contains(paragraph), range.location >= 0, range.length >= 0,
+              range.location <= original.utf16.count, range.length <= original.utf16.count - range.location,
+              !replacement.unicodeScalars.contains(where: { $0.value < 32 && $0.value != 9 }) else { throw invalid }
+        let ids = object.paragraphs[paragraph]
+        let strings = ids.map { sheet.runs[$0].text }
+        guard !ids.isEmpty, strings.joined().utf16.elementsEqual(original.utf16) else { throw invalid }
+        var offset = 0
+        var active: Int?
+        for (i, str) in strings.enumerated() {
+            let length = str.utf16.count
+            let end = offset + length
+            defer { offset = end }
+            let lower = max(offset, range.location), upper = min(end, NSMaxRange(range))
+            let insert = range.length == 0 && active == nil && range.location >= offset &&
+                (range.location < end || i == ids.count - 1)
+            guard insert || lower < upper else { continue }
+            let local = NSRange(location: lower - offset, length: upper - lower)
+            let value = (str as NSString).replacingCharacters(in: local, with: active == nil ? replacement : "")
+            sheet.runs[ids[i]].node.setText(value)
+            if active == nil { active = ids[i] }
+        }
+        guard let active else { throw invalid }
+        changed.insert(paths[index])
+        return active
     }
 }

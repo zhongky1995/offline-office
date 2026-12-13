@@ -2,87 +2,14 @@ import AppKit
 import Foundation
 import PDFKit
 
-enum LibreOffice {
-    enum PreviewFormat {
-        case slides, word, sheets
-
-        var exportFilter: String {
-            switch self {
-            case .slides:
-                return #"pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"},"UseLosslessCompression":{"type":"boolean","value":"true"},"ReduceImageResolution":{"type":"boolean","value":"false"}}"#
-            case .sheets:
-                return #"pdf:calc_pdf_Export:{"SinglePageSheets":{"type":"boolean","value":"true"},"UseLosslessCompression":{"type":"boolean","value":"true"},"ReduceImageResolution":{"type":"boolean","value":"false"}}"#
-            case .word:
-                return #"pdf:writer_pdf_Export:{"UseLosslessCompression":{"type":"boolean","value":"true"},"ReduceImageResolution":{"type":"boolean","value":"false"},"ExportBookmarks":{"type":"boolean","value":"true"}}"#
-            }
-        }
-    }
-
-    static var application: URL? {
-        let paths = ["/Applications/LibreOffice.app",
-                     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/LibreOffice.app").path]
-        return paths.first(where: { FileManager.default.fileExists(atPath: $0) }).map { URL(fileURLWithPath: $0) }
-            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "org.libreoffice.script")
-    }
-
-    static func render(_ source: URL, as format: PreviewFormat, using application: URL, draft: [String: Data] = [:]) throws -> Data {
-        let manager = FileManager.default
-        let workspace = manager.temporaryDirectory.appendingPathComponent("offline-office-preview-\(UUID().uuidString)", isDirectory: true)
-        try manager.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? manager.removeItem(at: workspace) }
-        let input: URL
-        if draft.isEmpty {
-            input = source
-        } else {
-            let folder = workspace.appendingPathComponent("draft", isDirectory: true)
-            try manager.createDirectory(at: folder, withIntermediateDirectories: false)
-            input = folder.appendingPathComponent(source.lastPathComponent)
-            try manager.copyItem(at: source, to: input)
-            try OfficePackage.updateArchive(input, parts: draft)
-        }
-        let profile = workspace.appendingPathComponent("profile", isDirectory: true)
-        let user = profile.appendingPathComponent("user", isDirectory: true)
-        try manager.createDirectory(at: user, withIntermediateDirectories: true)
-        let settings = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <oor:items xmlns:oor="http://openoffice.org/2001/registry">
-              <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
-                <prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop>
-              </item>
-            </oor:items>
-            """
-        try Data(settings.utf8).write(to: user.appendingPathComponent("registrymodifications.xcu"))
-        // A private profile keeps preview generation independent of the editor already running.
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        process.arguments = [
-            "-p", "(version 1) (allow default) (deny network-outbound (remote ip \"*:*\"))",
-            application.appendingPathComponent("Contents/MacOS/soffice").path,
-            "-env:UserInstallation=\(profile.absoluteString)",
-            "--headless", "--nologo", "--norestore", "--convert-to",
-            format.exportFilter,
-            "--outdir", workspace.path, input.path
-        ]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        let timeout = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 35, execute: timeout)
-        process.waitUntilExit()
-        timeout.cancel()
-        let result = workspace.appendingPathComponent(source.deletingPathExtension().lastPathComponent + ".pdf")
-        guard process.terminationStatus == 0, manager.fileExists(atPath: result.path) else {
-            throw OfficeError("无法生成版面预览，请尝试在 LibreOffice 中打开。")
-        }
-        return try Data(contentsOf: result)
-    }
-}
-
 final class LocalPDF {
     let url: URL
-    let document: PDFDocument
+    private(set) var document: PDFDocument
+
+    func restore(_ data: Data) throws {
+        guard let value = PDFDocument(data: data), value.pageCount > 0 else { throw OfficeError("无法恢复 PDF。") }
+        document = value
+    }
     private var version: FileVersion
     private let hasSignatureField: Bool
 

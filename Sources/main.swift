@@ -21,16 +21,13 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         add("打开文件…", #selector(openFile), "o", to: fileMenu)
         add("保存", #selector(saveFile), "s", to: fileMenu)
         add("关闭文档", #selector(closeFile), "w", to: fileMenu)
-        fileMenu.addItem(.separator())
-        add("在 LibreOffice 中打开", #selector(openInLibreOffice), "", to: fileMenu)
         file.submenu = fileMenu
         menu.addItem(file)
 
         let edit = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
-        editMenu.addItem(withTitle: "撤销输入", action: Selector(("undo:")), keyEquivalent: "z")
-        let redo = editMenu.addItem(withTitle: "重做输入", action: Selector(("redo:")), keyEquivalent: "z")
-        redo.keyEquivalentModifierMask = [.command, .shift]
+        add("撤销", #selector(undoEdit), "z", to: editMenu)
+        add("重做", #selector(redoEdit), "Z", to: editMenu)
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
@@ -86,10 +83,20 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         item.target = self
     }
 
+    private var fieldUndo: UndoManager? {
+        guard let view = NSApp.keyWindow?.firstResponder as? NSTextView,
+              view.isFieldEditor || NSApp.keyWindow !== window else { return nil }
+        return view.undoManager
+    }
+    @objc private func undoEdit() {
+        if let fieldUndo { fieldUndo.undo() } else { workspace.undo() }
+    }
+    @objc private func redoEdit() {
+        if let fieldUndo { fieldUndo.redo() } else { workspace.undo(true) }
+    }
     @objc private func openFile() { displayWindow(); workspace.chooseFile() }
     @objc private func saveFile() { workspace.save() }
     @objc private func closeFile() { workspace.closeFile() }
-    @objc private func openInLibreOffice() { workspace.openInLibreOffice() }
     @objc private func findDocument() { workspace.openFind() }
     @objc private func findNext() { workspace.find() }
     @objc private func findPrevious() { workspace.find(-1) }
@@ -101,18 +108,15 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(undoEdit): return fieldUndo?.canUndo ?? workspace.canUndo
+        case #selector(redoEdit): return fieldUndo?.canRedo ?? workspace.canRedo
         case #selector(saveFile): return workspace.isDirty
         case #selector(closeFile): return workspace.url != nil
         case #selector(findDocument): return workspace.canSearch
         case #selector(findNext), #selector(findPrevious):
             return workspace.canSearch && workspace.showFind && !workspace.findText.isEmpty && !workspace.findScanning
-        case #selector(fitWidth), #selector(fitPage): return workspace.canvasDocument != nil
+        case #selector(fitWidth), #selector(fitPage): return workspace.canvasDocument != nil || workspace.slideCanvas != nil || workspace.wordCanvas != nil
         case #selector(zoomIn), #selector(zoomOut), #selector(actualSize): return workspace.canZoom
-        case #selector(openInLibreOffice):
-            switch workspace.editor {
-            case .workbook, .presentation, .word: return true
-            default: return false
-            }
         default: return true
         }
     }

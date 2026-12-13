@@ -1,5 +1,6 @@
 import AppKit
 import PDFKit
+import QuickLookUI
 import SwiftUI
 
 enum PageZoom {
@@ -65,6 +66,7 @@ struct PDFCanvas: NSViewRepresentable {
         view.pageBreakMargins = NSEdgeInsets(top: 17, left: 18, bottom: 17, right: 18)
         view.displayMode = slideIndex == nil ? .singlePageContinuous : .singlePage
         view.displayDirection = .vertical
+        if workspace.showSheetLayout { view.fit(.width) }
         view.setAccessibilityLabel(accessibilityName ?? (slideIndex == nil ? "文档页面" : "幻灯片页面"))
         context.coordinator.attach(to: view)
         return view
@@ -151,8 +153,9 @@ struct SheetGrid: NSViewRepresentable {
         table.delegate = context.coordinator
         table.handler = context.coordinator
         table.setAccessibilityLabel("工作表网格")
-        table.toolTip = "拖动列标题右边线调整列宽，拖动行号下边线调整行高"
+        table.toolTip = "双击编辑，拖选区域。拖右下角小方块延伸序列或公式，按住 ⌥ 拖动可重复原内容。"
         scroll.documentView = table
+        table.watchViewport(scroll.contentView)
         scroll.hasHorizontalScroller = true
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -166,12 +169,40 @@ struct SheetGrid: NSViewRepresentable {
     }
 
     final class GridHeader: NSTableHeaderView {
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            guard let table = tableView as? GridTable, visibleRect.minX > 0 else { return }
+            let count = PaneGeometry(table).columnCount
+            guard count > 0 else { return }
+            for index in 0...count {
+                let box = headerRect(ofColumn: index).offsetBy(dx: visibleRect.minX, dy: 0)
+                NSColor.controlBackgroundColor.setFill()
+                box.fill()
+                table.tableColumns[index].headerCell.draw(withFrame: box, in: self)
+            }
+        }
+
         override func mouseDown(with event: NSEvent) {
             guard let table = tableView as? GridTable, let handler = table.handler, handler.canResize else {
                 super.mouseDown(with: event)
                 return
             }
             let point = convert(event.locationInWindow, from: nil)
+            let pane = PaneGeometry(table)
+            if pane.width > 0, visibleRect.minX > 0, point.x < visibleRect.minX + pane.width + 5 {
+                if let index = (1...pane.columnCount).first(where: {
+                    abs(point.x - visibleRect.minX - headerRect(ofColumn: $0).maxX) <= 5
+                }), let window {
+                    let column = table.tableColumns[index]
+                    let initial = column.width
+                    while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+                        column.width = min(column.maxWidth, max(column.minWidth, initial + next.locationInWindow.x - event.locationInWindow.x))
+                        if next.type == .leftMouseUp { break }
+                    }
+                    if !handler.finishColumn(column) { column.width = initial }
+                }
+                return
+            }
             let divider = table.tableColumns.indices.dropFirst().first {
                 abs(headerRect(ofColumn: $0).maxX - point.x) <= 5
             }
@@ -188,41 +219,319 @@ struct SheetGrid: NSViewRepresentable {
         }
     }
 
-    final class GridTable: NSTableView {
+    // Non-interactive overlay keeps the handle visible above labels and grid lines.
+    final class GridOutline: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        var preview = false
+        var showsHandle = true
+
+        override func draw(_ dirtyRect: NSRect) {
+            let edge = NSColor(srgbRed: 0.02, green: 0.47, blue: 0.38, alpha: 1)
+            let line = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1))
+            line.lineWidth = 1.7
+            if preview {
+                edge.withAlphaComponent(0.10).setFill()
+                bounds.fill()
+                line.setLineDash([5, 3], count: 2, phase: 0)
+            }
+            edge.setStroke()
+            line.stroke()
+            if showsHandle {
+                let grip = NSRect(x: bounds.maxX - 9, y: bounds.maxY - 9, width: 9, height: 9)
+                NSColor.white.setFill()
+                grip.fill()
+                edge.setFill()
+                grip.insetBy(dx: 1, dy: 1).fill()
+            }
+        }
+    }
+
+    final class GridTable: NSTableView, NSTextFieldDelegate {
         weak var handler: Coordinator?
+        private var trackingCells = false
+        private let outline = GridOutline()
+        private let surface = GridSurface()
+        var updating = false
+
+        func watchViewport(_ clip: NSClipView) {
+            clip.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged),
+                name: NSView.boundsDidChangeNotification, object: clip)
+            NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged),
+                name: NSTableView.columnDidResizeNotification, object: self)
+        }
+
+        @objc func viewportChanged() {
+            guard !updating, superview != nil, let sheet = workspace?.sheet else { return }
+            surface.refresh(self)
+            if let clip = headerView?.superview as? NSClipView,
+               abs(clip.bounds.minX - visibleRect.minX) > 0.25 {
+                clip.scroll(to: NSPoint(x: visibleRect.minX, y: clip.bounds.minY))
+            }
+            headerView?.needsDisplay = true
+            if !sheet.frozen.isEmpty || !sheet.merges.isEmpty {
+                showSelection()
+                refreshEditor()
+            }
+        }
+
+        private func displayedRect(_ range: GridSelection) -> NSRect? {
+            let area = range.multiple ? range : workspace?.sheet?.mergedRange(at: range.first) ?? range
+            guard let logical = handler?.rect(for: area, in: self) else { return nil }
+            return PaneGeometry(self).displayed(logical)
+        }
+
+        private let preview = GridOutline()
+        private var selectionFrame = NSRect.zero
+        private var fillSource: GridSelection?
+        private var dragFill: GridFill?
+        private var handle: NSRect? {
+            guard !outline.isHidden, outline.showsHandle, editorField == nil, outline.superview != nil else { return nil }
+            return NSRect(x: selectionFrame.maxX - 10, y: selectionFrame.maxY - 10, width: 11, height: 11)
+        }
+
+        func showSelection() {
+            guard let clip = superview, let workspace, let rect = displayedRect(workspace.selection), editorField == nil else {
+                outline.isHidden = true
+                return
+            }
+            // NSTableView inserts recycled row views above its own subviews.
+            // Keep the outline in the scrolling clip view, above the document.
+            if outline.superview == nil || clip.subviews.last === surface {
+                clip.addSubview(outline, positioned: .above, relativeTo: nil)
+            }
+            let showsHandle = handler?.canResize == true && workspace.sheet?.intersectsMerge(workspace.selection) == false
+            let changed = selectionFrame != rect || outline.isHidden || outline.showsHandle != showsHandle
+            selectionFrame = rect
+            outline.frame = convert(rect, to: clip)
+            outline.showsHandle = showsHandle
+            outline.isHidden = false
+            if changed {
+                outline.needsDisplay = true
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+
+        private func showFill(_ fill: GridFill?) {
+            if dragFill == fill { return }
+            dragFill = fill
+            guard let clip = superview, let fill, let rect = displayedRect(fill.destination) else {
+                preview.removeFromSuperview()
+                return
+            }
+            preview.preview = true
+            preview.showsHandle = false
+            preview.frame = convert(rect, to: clip)
+            if preview.superview == nil { clip.addSubview(preview, positioned: .above, relativeTo: nil) }
+            preview.needsDisplay = true
+        }
+
+        private func endFill(commit: Bool, repeatOnly: Bool = false) {
+            let result = dragFill
+            fillSource = nil
+            showFill(nil)
+            if commit, let result { workspace?.fillCells(result, repeatOnly: repeatOnly) }
+        }
+
+        private var editorField: NSTextField?
+        private var editID: UUID?
+        private var workspace: Workspace? { handler?.workspace }
+
+        private func beginEditing(row: Int, column: Int) {
+            guard let workspace, let window, workspace.canEdit, editorField == nil else { return }
+            let field = NSTextField(string: workspace.draftText)
+            field.delegate = self
+            field.usesSingleLineMode = true
+            field.isAutomaticTextCompletionEnabled = false
+            field.focusRingType = .none
+            field.isBordered = false
+            field.drawsBackground = true
+            field.wantsLayer = true
+            field.layer?.borderColor = NSColor.systemTeal.cgColor
+            field.layer?.borderWidth = 2
+            field.setAccessibilityLabel("编辑 " + workspace.address.label)
+            editID = workspace.draftID
+            editorField = field
+            outline.isHidden = true
+            positionEditor(row: row, column: column)
+            superview?.addSubview(field, positioned: .above, relativeTo: nil)
+            window.makeFirstResponder(field)
+            if let text = field.currentEditor() as? NSTextView {
+                text.isAutomaticQuoteSubstitutionEnabled = false
+                text.isAutomaticDashSubstitutionEnabled = false
+                text.isAutomaticSpellingCorrectionEnabled = false
+                text.selectAll(nil)
+            }
+        }
+
+        private func positionEditor(row: Int, column: Int) {
+            guard let field = editorField, let workspace else { return }
+            guard let clip = superview else { return }
+            guard var box = displayedRect(GridSelection(workspace.address)) else {
+                field.isHidden = true
+                return
+            }
+            field.isHidden = false
+            let font = NSFont.systemFont(ofSize: min(28, max(13, CGFloat(workspace.gridZoomPercent) * 0.13)))
+            field.font = font
+            let textWidth = (String(workspace.draftText.prefix(256)) as NSString).size(withAttributes: [.font: font]).width
+            box.size.width = min(max(box.width, textWidth + 14, 40), visibleRect.width)
+            box.origin.x = max(visibleRect.minX, min(box.minX, visibleRect.maxX - box.width))
+            box.size.height = max(box.height, field.intrinsicContentSize.height + 4)
+            field.frame = convert(box, to: clip)
+        }
+
+        func refreshEditor() {
+            guard editorField != nil else { return }
+            guard let workspace, editID == workspace.draftID, workspace.showingGrid,
+                  let (row, column) = handler?.activePosition else {
+                dismissEditor()
+                return
+            }
+            positionEditor(row: row, column: column)
+        }
+
+        private func dismissEditor() {
+            guard let field = editorField else { return }
+            editorField = nil
+            editID = nil
+            field.delegate = nil
+            let focused = field.currentEditor() != nil
+            field.abortEditing()
+            field.removeFromSuperview()
+            if focused { window?.makeFirstResponder(self) }
+            showSelection()
+        }
+
+        private func finishEditing() -> Bool {
+            guard editorField != nil, let workspace else { return true }
+            if editID == workspace.draftID && !workspace.finishCellEdit() { return false }
+            dismissEditor()
+            window?.makeFirstResponder(self)
+            return true
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = editorField, let workspace, editID == workspace.draftID else { return }
+            workspace.typeInCell(field.stringValue)
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            guard let field = editorField, notification.object as? NSTextField === field else { return }
+            let valid = editID == workspace?.draftID
+            dismissEditor()
+            if valid { _ = workspace?.finishCellEdit() }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            switch command {
+            case #selector(NSResponder.cancelOperation(_:)):
+                if editID == workspace?.draftID { workspace?.cancelCellEdit() }
+                dismissEditor()
+                window?.makeFirstResponder(self)
+            case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertTab(_:)),
+                 #selector(NSResponder.insertBacktab(_:)):
+                let vertical = command == #selector(NSResponder.insertNewline(_:))
+                let backwards = command == #selector(NSResponder.insertBacktab(_:)) ||
+                    (vertical && NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
+                let step = backwards ? -1 : 1
+                if finishEditing() { handler?.move(rows: vertical ? step : 0, columns: vertical ? 0 : step) }
+            default: return false
+            }
+            return true
+        }
 
         override func resetCursorRects() {
             super.resetCursorRects()
+            if let handle { addCursorRect(handle, cursor: .crosshair) }
             guard handler?.canResize == true, !tableColumns.isEmpty else { return }
-            let gutter = rect(ofColumn: 0)
-            let visible = visibleRect
+            let pane = PaneGeometry(self)
+            let gutter = rect(ofColumn: 0).offsetBy(dx: pane.width > 0 ? pane.viewport.minX : 0, dy: 0)
+            let visible = pane.viewport
+            for row in 0..<pane.rowCount {
+                let edge = visible.minY + rect(ofRow: row).maxY
+                addCursorRect(NSRect(x: gutter.minX, y: edge - 4, width: gutter.width, height: 8), cursor: .resizeUpDown)
+            }
             guard visible.intersects(gutter) else { return }
             let nearby = rows(in: visible.insetBy(dx: 0, dy: -5))
             guard nearby.location != NSNotFound else { return }
             for row in nearby.location..<NSMaxRange(nearby) {
                 let edge = rect(ofRow: row).maxY
+                if edge <= visible.minY + pane.height { continue }
                 let grip = NSRect(x: gutter.minX, y: edge - 4, width: gutter.width, height: 8)
                 addCursorRect(grip, cursor: .resizeUpDown)
             }
         }
 
         override func mouseDown(with event: NSEvent) {
+            trackingCells = false
+            endFill(commit: false)
+            guard finishEditing() else { return }
             let point = convert(event.locationInWindow, from: nil)
-            let row = row(at: point)
-            let column = column(at: point)
+            if let handle, handle.contains(point), let workspace, event.clickCount == 1 {
+                window?.makeFirstResponder(self)
+                guard workspace.finishCellEdit() else { return }
+                fillSource = workspace.selection
+                return
+            }
+            let pane = PaneGeometry(self)
+            let logical = pane.logical(point)
+            let row = row(at: logical)
+            let column = column(at: logical)
             if column == 0, let handler, handler.canResize {
-                let above = self.row(at: NSPoint(x: point.x, y: point.y - 4))
-                if above >= 0, abs(rect(ofRow: above).maxY - point.y) <= 4 {
+                if pane.height > 0, abs(point.y - pane.viewport.minY - pane.height) <= 4 {
+                    dragRow(pane.rowCount - 1, startingAt: event, with: handler)
+                    return
+                }
+                let above = self.row(at: NSPoint(x: logical.x, y: logical.y - 4))
+                if above >= 0, abs(rect(ofRow: above).maxY - logical.y) <= 4 {
                     dragRow(above, startingAt: event, with: handler)
                     return
                 }
             }
             if row >= 0 && column > 0 {
                 window?.makeFirstResponder(self)
-                handler?.select(row: row, column: column)
+                guard let workspace, let address = handler?.address(row: row, column: column) else { return }
+                if event.modifierFlags.contains(.shift), !workspace.hasDraft {
+                    workspace.extendSelection(to: address)
+                } else {
+                    let anchor = workspace.sheet?.mergedRange(at: address)?.first ?? address
+                    workspace.selectCell(anchor)
+                    guard workspace.address == anchor else { return }
+                    if event.clickCount == 2 {
+                        beginEditing(row: row, column: column)
+                        return
+                    }
+                }
+                trackingCells = true
                 return
             }
             super.mouseDown(with: event)
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard trackingCells || fillSource != nil, numberOfRows > 0, numberOfColumns > 1 else { return }
+            autoscroll(with: event)
+            var point = convert(event.locationInWindow, from: nil)
+            point.x = min(max(point.x, rect(ofColumn: 1).minX + 1), rect(ofColumn: numberOfColumns - 1).maxX - 1)
+            point.y = min(max(point.y, 1), rect(ofRow: numberOfRows - 1).maxY - 1)
+            let logical = PaneGeometry(self).logical(point)
+            if let end = handler?.address(row: row(at: logical), column: column(at: logical)) {
+                if let source = fillSource {
+                    let box = selectionFrame
+                    let dx = max(box.minX - point.x, point.x - box.maxX, 0)
+                    let dy = max(box.minY - point.y, point.y - box.maxY, 0)
+                    showFill(GridFill(source, to: end, preferRows: dy >= dx))
+                } else if let workspace {
+                    workspace.extendSelection(to: workspace.sheet?.mergedRange(at: end)?.first == workspace.address ? workspace.address : end)
+                }
+            }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            trackingCells = false
+            if fillSource != nil { endFill(commit: true, repeatOnly: event.modifierFlags.contains(.option)) }
         }
 
         private func dragRow(_ row: Int, startingAt event: NSEvent, with handler: Coordinator) {
@@ -251,12 +560,26 @@ struct SheetGrid: NSViewRepresentable {
             }
         }
 
-        @objc func paste(_ sender: Any?) { handler?.paste() }
+        @objc func copy(_ sender: Any?) { workspace?.copyCells() }
+        @objc func paste(_ sender: Any?) { workspace?.pasteCells() }
 
         override func magnify(with event: NSEvent) { handler?.magnify(event.magnification) }
 
         override func keyDown(with event: NSEvent) {
+            if fillSource != nil {
+                if event.keyCode == 53 { endFill(commit: false) }
+                return
+            }
             switch event.keyCode {
+            case 36, 76:
+                if let (row, column) = handler?.activePosition, let workspace {
+                    workspace.selectCell(workspace.address)
+                    beginEditing(row: row, column: column)
+                }
+            case 51, 117: workspace?.clearCells()
+            case 53:
+                if let workspace { workspace.selectCell(workspace.address) }
+            case 48: handler?.move(rows: 0, columns: event.modifierFlags.contains(.shift) ? -1 : 1)
             case 123: handler?.move(rows: 0, columns: -1)
             case 124: handler?.move(rows: 0, columns: 1)
             case 125: handler?.move(rows: 1, columns: 0)
@@ -267,10 +590,14 @@ struct SheetGrid: NSViewRepresentable {
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-        private let workspace: Workspace
+        let workspace: Workspace
+        private var selection: GridSelection?
         private var currentWorksheet: Worksheet?
         private var currentRevision = -1
         private var currentColumn = 0
+        private var frozen: SheetFreeze = .none
+        private(set) var frozenRowCount = 0
+        private(set) var frozenColumnCount = 0
         private var currentAddress: CellAddress?
         private var lastScrollRequest = 0
         private var visibleRows: [Int]?
@@ -285,8 +612,13 @@ struct SheetGrid: NSViewRepresentable {
         init(_ workspace: Workspace) { self.workspace = workspace }
 
         func update(_ table: GridTable) {
+            table.updating = true
             let previous = currentAddress
-            let changesInColumns = currentColumn != workspace.columnStart
+            let previousFreeze = frozen
+            frozen = workspace.gridFreeze
+            let rangeChanged = selection != workspace.selection
+            selection = workspace.selection
+            let changesInColumns = currentColumn != workspace.columnStart || previousFreeze.columns != frozen.columns
             let changesInSheet = currentWorksheet !== workspace.sheet
             let newScale = CGFloat(workspace.gridZoomPercent) / 100
             let scaleChanged = scale != newScale
@@ -302,8 +634,12 @@ struct SheetGrid: NSViewRepresentable {
                 let number = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("row"))
                 number.title = ""
                 table.addTableColumn(number)
-                let end = min(currentColumn + 23, CellAddress.maxColumn)
-                columns = (currentColumn...end).filter { currentWorksheet?.isColumnHidden($0) != true }
+                let fixed = frozen.columns
+                let start = fixed + currentColumn
+                let end = min(start + Workspace.pageWidth, CellAddress.maxColumn + 1)
+                columns = (1..<(fixed + 1)).filter { currentWorksheet?.isColumnHidden($0) != true }
+                frozenColumnCount = columns.count
+                columns += (start..<end).filter { currentWorksheet?.isColumnHidden($0) != true }
                 for position in columns {
                     let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(String(position)))
                     column.title = CellAddress.letters(position)
@@ -326,7 +662,8 @@ struct SheetGrid: NSViewRepresentable {
                 table.window?.invalidateCursorRects(for: table)
             }
             let cellChanged = previous != currentAddress
-            let newLimit = min(CellAddress.maxRow, max((currentWorksheet?.lastRow ?? 1) + 30, workspace.address.row + 30))
+            let last = max(currentWorksheet?.lastRow ?? 1, workspace.address.row, frozen.rows)
+            let newLimit = min(CellAddress.maxRow, last + 30)
             let visibility = currentWorksheet?.visibilityRevision ?? 0
             let rowMappingChanged = changesInSheet || currentVisibility != visibility || rowLimit != newLimit
             if rowMappingChanged {
@@ -334,28 +671,56 @@ struct SheetGrid: NSViewRepresentable {
                 rowLimit = newLimit
                 visibleRows = currentWorksheet?.visibleRows(upTo: rowLimit)
             }
-            if changesInColumns || rowMappingChanged || currentRevision != workspace.revision || cellChanged || scaleChanged {
+            if rowMappingChanged || previousFreeze.rows != frozen.rows {
+                frozenRowCount = rowIndex(before: frozen.rows + 1)
+            }
+            if changesInColumns || rowMappingChanged || currentRevision != workspace.revision || scaleChanged {
                 currentRevision = workspace.revision
                 table.reloadData()
-            }
-            let scrollRequested = lastScrollRequest != workspace.sheetScrollRequest
-            lastScrollRequest = workspace.sheetScrollRequest
-            if changesInColumns || changesInSheet || cellChanged || scaleChanged || scrollRequested {
-                if let visibleRows {
-                    if let position = visibleRows.firstIndex(of: workspace.address.row) { table.scrollRowToVisible(position) }
-                } else {
-                    table.scrollRowToVisible(workspace.address.row - 1)
-                }
-                if let column = columns.firstIndex(of: workspace.address.column) {
-                    if column == 0, let scrolling = table.enclosingScrollView {
-                        let clip = scrolling.contentView
-                        clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY))
-                        scrolling.reflectScrolledClipView(clip)
-                    } else {
-                        table.scrollColumnToVisible(column + 1)
+            } else if rangeChanged || cellChanged {
+                // Keep a drag cheap, even on sheets with thousands of rows.
+                let visible = table.rows(in: table.visibleRect)
+                if visible.location != NSNotFound {
+                    let visibleColumns = table.columnIndexes(in: table.visibleRect)
+                    for row in visible.location..<NSMaxRange(visible) {
+                        for column in visibleColumns where column > 0 {
+                            guard let cell = table.view(atColumn: column, row: row, makeIfNecessary: false) as? GridLabel,
+                                  let address = address(row: row, column: column) else { continue }
+                            cell.selected = address == currentAddress
+                            cell.inRange = selection?.contains(address) == true
+                        }
                     }
                 }
             }
+            let scrollRequested = lastScrollRequest != workspace.sheetScrollRequest
+            lastScrollRequest = workspace.sheetScrollRequest
+            if changesInColumns || changesInSheet || cellChanged || scaleChanged || scrollRequested,
+               let (row, column) = activePosition {
+                let pane = PaneGeometry(table)
+                if row >= pane.rowCount { table.scrollRowToVisible(row) }
+                if column > pane.columnCount { table.scrollColumnToVisible(column) }
+                if let scroll = table.enclosingScrollView {
+                    let port = PaneGeometry(table).viewport
+                    let clip = scroll.contentView
+                    var origin = clip.bounds.origin
+                    let cell = table.frameOfCell(atColumn: column, row: row)
+                    if row >= pane.rowCount, pane.height > 0, cell.minY < port.minY + pane.height {
+                        origin.y += cell.minY - port.minY - pane.height
+                    }
+                    if column == 1 && pane.width == 0 { origin.x = 0 }
+                    if column > pane.columnCount, pane.width > 0, cell.minX < port.minX + pane.width {
+                        origin.x = max(0, cell.minX - pane.width)
+                    }
+                    if origin != clip.bounds.origin {
+                        clip.scroll(to: origin)
+                        scroll.reflectScrolledClipView(clip)
+                    }
+                }
+            }
+            table.updating = false
+            table.viewportChanged()
+            table.refreshEditor()
+            table.showSelection()
         }
 
         func numberOfRows(in tableView: NSTableView) -> Int { visibleRows?.count ?? rowLimit }
@@ -386,6 +751,7 @@ struct SheetGrid: NSViewRepresentable {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0
                 table.noteHeightOfRows(withIndexesChanged: IndexSet(integer: changed))
+                table.viewportChanged()
             }
         }
 
@@ -409,23 +775,52 @@ struct SheetGrid: NSViewRepresentable {
             let number = visibleRows?[row] ?? row + 1
             if let columnNumber = Int(column.identifier.rawValue), let currentWorksheet {
                 let address = CellAddress(row: number, column: columnNumber)
+                cell.inRange = selection?.contains(address) == true
                 let style = currentWorksheet.cellStyle(address)
                 let display = currentWorksheet.gridDisplay(address, style: style)
                 cell.configure(display.text, label: address.label, selected: address == currentAddress,
                                header: false, style: style, rightAligned: display.rightAligned, scale: scale)
             } else {
+                cell.inRange = false
                 cell.configure(String(number), label: "第 \(number) 行", selected: false, header: true,
                                style: SheetCellStyle(), rightAligned: true, scale: scale)
             }
             return cell
         }
 
-        func select(row: Int, column: Int) {
-            guard columns.indices.contains(column - 1) else { return }
-            workspace.selectCell(CellAddress(row: visibleRows?[row] ?? row + 1, column: columns[column - 1]))
+        func address(row: Int, column: Int) -> CellAddress? {
+            guard row >= 0, row < (visibleRows?.count ?? rowLimit), columns.indices.contains(column - 1) else { return nil }
+            return CellAddress(row: visibleRows?[row] ?? row + 1, column: columns[column - 1])
         }
 
-        func paste() { workspace.pasteCells() }
+        func rect(for range: GridSelection, in table: GridTable) -> NSRect? {
+            guard let first = position(CellAddress(row: range.rows.lowerBound, column: range.columns.lowerBound)),
+                  let last = position(CellAddress(row: range.rows.upperBound, column: range.columns.upperBound)) else { return nil }
+            return table.frameOfCell(atColumn: first.1, row: first.0)
+                .union(table.frameOfCell(atColumn: last.1, row: last.0))
+        }
+
+        var activePosition: (Int, Int)? { position(workspace.address) }
+
+        // Count only displayed rows before a sheet coordinate, including
+        // when the boundary itself is hidden by a filter.
+        private func rowIndex(before number: Int) -> Int {
+            guard let visibleRows else { return number - 1 }
+            var low = 0, high = visibleRows.count
+            while low < high {
+                let mid = (low + high) / 2
+                if visibleRows[mid] < number { low = mid + 1 } else { high = mid }
+            }
+            return low
+        }
+
+        private func position(_ cell: CellAddress) -> (Int, Int)? {
+            guard let column = columns.firstIndex(of: cell.column) else { return nil }
+            let row = rowIndex(before: cell.row)
+            guard row >= 0, row < rowLimit else { return nil }
+            if let visibleRows, row >= visibleRows.count || visibleRows[row] != cell.row { return nil }
+            return (row, column + 1)
+        }
 
         func magnify(_ amount: CGFloat) {
             workspace.setZoom(Int((CGFloat(workspace.gridZoomPercent) * (1 + amount)).rounded()))
@@ -433,8 +828,9 @@ struct SheetGrid: NSViewRepresentable {
 
         func move(rows: Int, columns: Int) {
             let position = workspace.address
-            let targetRow = min(CellAddress.maxRow, max(1, position.row + rows))
-            let targetColumn = min(CellAddress.maxColumn, max(1, position.column + columns))
+            let last = workspace.sheet?.mergedRange(at: position)?.last ?? position
+            let targetRow = min(CellAddress.maxRow, max(1, (rows > 0 ? last.row : position.row) + rows))
+            let targetColumn = min(CellAddress.maxColumn, max(1, (columns > 0 ? last.column : position.column) + columns))
             let row = rows == 0 ? position.row : workspace.nextVisibleRow(from: targetRow, direction: rows)
             let column = columns == 0 ? position.column : workspace.nextVisibleColumn(from: targetColumn, direction: columns)
             workspace.selectCell(CellAddress(row: row, column: column))
@@ -451,7 +847,8 @@ struct SheetGrid: NSViewRepresentable {
         private var bottom: NSLayoutConstraint?
         private var zoom: CGFloat = 1
         private var header = false
-        private var selected = false
+        var selected = false { didSet { if oldValue != selected { needsDisplay = true } } }
+        var inRange = false { didSet { if oldValue != inRange { needsDisplay = true } } }
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -510,7 +907,7 @@ struct SheetGrid: NSViewRepresentable {
             needsDisplay = true
         }
 
-        override func draw(_ dirtyRect: NSRect) {
+        static func drawBox(_ bounds: NSRect, style: SheetCellStyle, header: Bool, zoom: CGFloat, flipped: Bool) {
             (header ? NSColor.controlBackgroundColor : style.fill ?? .white).setFill()
             bounds.fill()
             for (side, edge) in style.edges {
@@ -521,14 +918,26 @@ struct SheetGrid: NSViewRepresentable {
                 switch side {
                 case "left": path.move(to: CGPoint(x: box.minX, y: box.minY)); path.line(to: CGPoint(x: box.minX, y: box.maxY))
                 case "right": path.move(to: CGPoint(x: box.maxX, y: box.minY)); path.line(to: CGPoint(x: box.maxX, y: box.maxY))
-                case "top": path.move(to: CGPoint(x: box.minX, y: box.maxY)); path.line(to: CGPoint(x: box.maxX, y: box.maxY))
-                default: path.move(to: CGPoint(x: box.minX, y: box.minY)); path.line(to: CGPoint(x: box.maxX, y: box.minY))
+                case "top":
+                    let y = flipped ? box.minY : box.maxY
+                    path.move(to: CGPoint(x: box.minX, y: y)); path.line(to: CGPoint(x: box.maxX, y: y))
+                default:
+                    let y = flipped ? box.maxY : box.minY
+                    path.move(to: CGPoint(x: box.minX, y: y)); path.line(to: CGPoint(x: box.maxX, y: y))
                 }
                 if edge.style.lowercased().contains("dash") { path.setLineDash([3 * zoom, 2 * zoom], count: 2, phase: 0) }
                 if edge.style == "dotted" { path.setLineDash([zoom, 2 * zoom], count: 2, phase: 0) }
                 edge.color.setStroke()
                 path.lineWidth = max(0.75, width * zoom)
                 path.stroke()
+            }
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            Self.drawBox(bounds, style: style, header: header, zoom: zoom, flipped: isFlipped)
+            if inRange && !selected {
+                NSColor.systemTeal.withAlphaComponent(0.22).setFill()
+                bounds.fill()
             }
             if selected {
                 NSColor.systemTeal.setStroke()
@@ -538,4 +947,18 @@ struct SheetGrid: NSViewRepresentable {
             }
         }
     }
+}
+
+
+struct LocalQuickLookView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> QLPreviewView {
+        let view = QLPreviewView(frame: .zero, style: .normal)!
+        view.previewItem = url as NSURL
+        return view
+    }
+
+    func updateNSView(_ view: QLPreviewView, context: Context) {}
+    static func dismantleNSView(_ view: QLPreviewView, coordinator: ()) { view.close() }
 }

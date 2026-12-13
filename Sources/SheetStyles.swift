@@ -12,7 +12,9 @@ struct SheetCellStyle {
 
         func font(at scale: CGFloat) -> NSFont {
             let points = max(5, min(700, size * scale))
-            let base = family.flatMap { NSFont(name: $0, size: points) } ?? .systemFont(ofSize: points)
+            let base = family.flatMap {
+                NSFont(name: $0, size: points) ?? NSFontManager.shared.font(withFamily: $0, traits: [], weight: 5, size: points)
+            } ?? .systemFont(ofSize: points)
             var traits: NSFontTraitMask = []
             if bold { traits.insert(.boldFontMask) }
             if italic { traits.insert(.italicFontMask) }
@@ -38,7 +40,7 @@ struct SheetCellStyle {
 final class SheetStyles {
     private let styles: [SheetCellStyle]
     private let customFormats: [Int: String]
-    private let date1904: Bool
+    let date1904: Bool
     private var numberFormatters: [String: NumberFormatter] = [:]
     private var dateFormatters: [String: DateFormatter] = [:]
 
@@ -121,6 +123,20 @@ final class SheetStyles {
         return styles.first ?? SheetCellStyle()
     }
 
+    func numberFormat(_ index: Int) -> SheetFormat.Number? {
+        if let code = customFormats[index] {
+            return SheetFormat.Number.allCases.first { $0.builtIn == nil && $0.code == code }
+        }
+        return SheetFormat.Number.allCases.first { $0.builtIn == index }
+    }
+
+    func isCalendarDate(_ index: Int) -> Bool {
+        if let code = customFormats[index], let pattern = Self.datePattern(code) {
+            return pattern.contains("y") || pattern.contains("d")
+        }
+        return (14...17).contains(index) || index == 22 || (27...31).contains(index) || (34...36).contains(index)
+    }
+
     func format(_ raw: String, number index: Int) -> String {
         guard index != 0, let value = Double(raw), value.isFinite else { return raw }
         if let date = Self.dates[index] { return formatDate(value, pattern: date) ?? raw }
@@ -169,8 +185,13 @@ final class SheetStyles {
     }
 
     private static func datePattern(_ code: String) -> String? {
-        let normalized = code.lowercased()
+        guard code.count <= 200 else { return nil }
+        let normalized = code.lowercased().replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: #"^\[\$-[^\]]+\]"#, with: "", options: .regularExpression)
         let recognized: [String: String] = [
+            "yyyy-m-d": "yyyy-M-d", "yyyy.mm.dd": "yyyy.MM.dd", "yyyy.m.d": "yyyy.M.d",
+            "yyyy年m月d日": "yyyy年M月d日", "yyyy年mm月dd日": "yyyy年MM月dd日",
+            "yyyy-mm": "yyyy-MM", "yyyy/m": "yyyy/M", "m/d/yy": "M/d/yy", "d-mmm-yy": "d-MMM-yy",
             "yyyy-mm-dd": "yyyy-MM-dd", "yyyy/m/d": "yyyy/M/d", "yyyy/mm/dd": "yyyy/MM/dd",
             "yy-mm-dd": "yy-MM-dd", "m/d/yyyy": "M/d/yyyy", "mm/dd/yyyy": "MM/dd/yyyy",
             "dd/mm/yyyy": "dd/MM/yyyy", "yyyy-mm-dd hh:mm": "yyyy-MM-dd HH:mm",
@@ -189,6 +210,8 @@ final class SheetStyles {
 
     private static let dates = [
         14: "MM-dd-yy", 15: "d-MMM-yy", 16: "d-MMM", 17: "MMM-yy", 18: "h:mm a", 19: "h:mm:ss a",
+        27: "yyyy/MM/dd", 28: "yyyy年M月d日", 29: "yyyy年M月d日", 30: "M/d/yy", 31: "yyyy年M月d日",
+        34: "yyyy年M月", 35: "M月d日", 36: "yyyy/MM/dd",
         20: "H:mm", 21: "H:mm:ss", 22: "M/d/yy H:mm", 45: "mm:ss", 47: "mmss.S"
     ]
 

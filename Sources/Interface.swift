@@ -13,6 +13,10 @@ struct WorkspaceView: View {
             if let editor = workspace.editor {
                 documentToolbar(for: editor)
                 Divider()
+                if workspace.showingGrid {
+                    SheetFormatBar(workspace: workspace)
+                    Divider()
+                }
                 if workspace.canReplaceWord {
                     wordFormatting
                     Divider()
@@ -79,19 +83,57 @@ struct WorkspaceView: View {
             Button { workspace.save() } label: { Label("保存", systemImage: "square.and.arrow.down") }
                 .disabled(!workspace.isDirty)
                 .help("保存回原文件（⌘S）")
+            Button { workspace.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                .disabled(!workspace.canUndo).help("撤销（⌘Z）").accessibilityLabel("撤销")
+            Button { workspace.undo(true) } label: { Image(systemName: "arrow.uturn.forward") }
+                .disabled(!workspace.canRedo).help("重做（⇧⌘Z）").accessibilityLabel("重做")
             Spacer()
             switch editor {
             case .word:
-                Button { workspace.showNavigation.toggle() } label: { Label("导航", systemImage: "sidebar.left") }
-                    .disabled(workspace.preview == nil)
+                Button { workspace.toggleWordNavigation() } label: { Label("导航", systemImage: "sidebar.left") }
+                    .disabled(!workspace.canSearch)
                 Button { workspace.openFind() } label: { Label("查找", systemImage: "magnifyingglass") }
-                    .disabled(workspace.preview == nil)
+                    .disabled(!workspace.canSearch)
                 if workspace.canReplaceWord {
                     Button { workspace.replaceWordText() } label: { Label("替换文字…", systemImage: "text.cursor") }
                 }
                 Button { workspace.exportWordPDF() } label: { Label("导出 PDF…", systemImage: "square.and.arrow.up") }
                     .disabled(!workspace.canExportWordPDF)
-                libreOfficeButton
+            case .workbook:
+                if workspace.showingGrid, let sheet = workspace.sheet {
+                    let frozen = sheet.frozen
+                    let merged = sheet.intersectsMerge(workspace.selection)
+                    let target = SheetFreeze(before: workspace.address)
+                    Menu {
+                        Button(target.isEmpty ? "按所选单元格冻结（请选 A1 以外的单元格）" :
+                               "按 \(workspace.address.label) 冻结\(target.summary)") {
+                            workspace.freezeAtSelection()
+                        }.disabled(target.isEmpty || frozen == target)
+                        Divider()
+                        Toggle("冻结首行", isOn: Binding(get: { frozen.rows == 1 }, set: { on in
+                            workspace.setFreeze(SheetFreeze(rows: on ? 1 : 0, columns: frozen.columns))
+                        }))
+                        Toggle("冻结首列", isOn: Binding(get: { frozen.columns == 1 }, set: { on in
+                            workspace.setFreeze(SheetFreeze(rows: frozen.rows, columns: on ? 1 : 0))
+                        }))
+                        Button("同时冻结首行和首列") { workspace.setFreeze(.both) }.disabled(frozen == .both)
+                        Divider()
+                        Button("取消冻结") { workspace.setFreeze(.none) }.disabled(frozen.isEmpty)
+                    } label: {
+                        Label(frozen.isEmpty ? "冻结" : "已冻结 · \(frozen.boundary.label)", systemImage: "tablecells")
+                    }
+                    .fixedSize().disabled(!sheet.canResize)
+                    .help(frozen.isEmpty ? "选中单元格，冻结它上方的行和左侧的列" : "已冻结\(frozen.summary)")
+                    Button { workspace.mergeCells(unmerge: merged) } label: {
+                        Label(merged ? "取消合并" : "合并单元格", systemImage: merged ? "arrow.left.and.right" : "arrow.left.and.right.square")
+                    }
+                    .disabled(!sheet.canResize || (!workspace.selection.multiple && !merged))
+                    .help(merged ? "取消选区内的合并，保留原有内容" : "拖选区域后合并，只允许左上角已有内容")
+                }
+                Button { workspace.openFind() } label: { Label("查找", systemImage: "magnifyingglass") }
+                    .disabled(!workspace.canSearch)
+            case .quickLook:
+                EmptyView()
             case .pdf(let pdf):
                 Button { workspace.openFind() } label: { Label("查找", systemImage: "magnifyingglass") }
                 Button { workspace.highlight() } label: { Label("高亮", systemImage: "highlighter") }
@@ -107,7 +149,6 @@ struct WorkspaceView: View {
                     .disabled(!pdf.canAssemble)
             default:
                 Button { workspace.openFind() } label: { Label("查找", systemImage: "magnifyingglass") }
-                libreOfficeButton
             }
         }
         .buttonStyle(.bordered)
@@ -119,7 +160,9 @@ struct WorkspaceView: View {
     private var wordFormatting: some View {
         HStack(spacing: 9) {
             Group {
-                Button { workspace.editWordSelection() } label: { Label("修改选中文字…", systemImage: "pencil") }
+                if workspace.wordCanvas == nil {
+                    Button { workspace.editWordSelection() } label: { Label("修改选中文字…", systemImage: "pencil") }
+                }
                 Button { workspace.editWordSelection(.bold) } label: { Image(systemName: "bold") }
                     .accessibilityLabel("粗体").help("切换粗体")
                 Button { workspace.editWordSelection(.italic) } label: { Image(systemName: "italic") }
@@ -133,7 +176,7 @@ struct WorkspaceView: View {
                 ProgressView().controlSize(.small)
                 Text("正在更新版面…").font(.caption).foregroundStyle(.secondary)
             } else if !workspace.hasPDFSelection {
-                Text("在页面上选中文字后可编辑或设置格式。").font(.caption).foregroundStyle(.secondary)
+                Text(workspace.wordCanvas == nil ? "在页面上选中文字后可编辑或设置格式。" : "点正文直接输入，选中文字可设置格式。").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
         }
@@ -143,27 +186,34 @@ struct WorkspaceView: View {
         .background(.bar)
     }
 
-    private var libreOfficeButton: some View {
-        Button { workspace.openInLibreOffice() } label: {
-            Label("在 LibreOffice 中打开", systemImage: "arrow.up.right.square")
-        }
-    }
-
     @ViewBuilder private func editorBody(for editor: Workspace.Editor) -> some View {
         switch editor {
         case .workbook(let workbook):
             WorkbookView(workspace: workspace, workbook: workbook)
+        case .quickLook(let url):
+            LocalQuickLookView(url: url).id(url)
         case .presentation(let presentation):
             PresentationView(workspace: workspace, presentation: presentation)
         case .word:
-            HStack(spacing: 0) {
-                if workspace.showNavigation, let view = workspace.pdfView {
-                    WordNavigation(workspace: workspace, view: view)
-                    Divider()
+            if let canvas = workspace.wordCanvas {
+                HStack(spacing: 0) {
+                    if workspace.showNavigation {
+                        PaperNavigation(workspace: workspace, canvas: canvas)
+                        Divider()
+                    }
+                    WordPaper(canvas: canvas).id(ObjectIdentifier(canvas))
+                        .overlay { if workspace.wordPageCount == 0 { ProgressView("正在排版…") } }
                 }
-                OfficePreview(workspace: workspace)
+            } else {
+                HStack(spacing: 0) {
+                    if workspace.showNavigation, let view = workspace.pdfView {
+                        WordNavigation(workspace: workspace, view: view)
+                        Divider()
+                    }
+                    OfficePreview(workspace: workspace)
+                }
+                .id(workspace.url)
             }
-            .id(workspace.url)
         case .pdf(let pdf):
             HStack(spacing: 0) {
                 PDFCanvas(document: pdf.document, workspace: workspace).id(pdf.url)
@@ -256,8 +306,21 @@ struct WorkspaceView: View {
             } else {
                 Label("本地文件", systemImage: "internaldrive").foregroundStyle(.secondary)
             }
+            if !workspace.calculationMessage.isEmpty {
+                Divider().frame(height: 13)
+                Text(workspace.calculationMessage)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(workspace.calculationMessage)
+            }
             Spacer()
-            if let document = workspace.readablePDF {
+            if let canvas = workspace.wordCanvas {
+                Button { canvas.go(workspace.pdfPage-1) } label: { Image(systemName: "chevron.left") }
+                    .disabled(workspace.pdfPage <= 1).accessibilityLabel("上一页")
+                Text("\(workspace.pdfPage) / \(workspace.wordPageCount)").monospacedDigit()
+                Button { canvas.go(workspace.pdfPage+1) } label: { Image(systemName: "chevron.right") }
+                    .disabled(workspace.pdfPage >= workspace.wordPageCount).accessibilityLabel("下一页")
+            } else if let document = workspace.readablePDF {
                 Button { workspace.pdfView?.goToPreviousPage(nil) } label: { Image(systemName: "chevron.left") }
                     .disabled(workspace.pdfPage <= 1).accessibilityLabel("上一页")
                 Text("\(workspace.pdfPage) / \(document.pageCount)")
@@ -289,7 +352,7 @@ struct WorkspaceView: View {
                 .help("选择缩放比例（⌘0 回到 100%）")
                 Button { workspace.changeZoom(1) } label: { Image(systemName: "plus.magnifyingglass") }
                     .accessibilityLabel("放大").help("放大（⌘+）")
-                if workspace.canvasDocument != nil {
+                if workspace.canvasDocument != nil || workspace.slideCanvas != nil || workspace.wordCanvas != nil {
                     Divider().frame(height: 13)
                     Button("适合整页") { workspace.fitZoom(.page) }
                     Button("适合页宽") { workspace.fitZoom(.width) }
@@ -310,16 +373,17 @@ private struct WorkbookView: View {
     @ObservedObject var workspace: Workspace
     let workbook: Workbook
 
+
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
+                HStack(spacing: 8) {
                     Picker("工作表", selection: Binding(get: { workspace.index }, set: workspace.selectSheet)) {
                         ForEach(workbook.sheets.indices, id: \.self) { index in
                             Text(workbook.sheets[index].name).tag(index)
                         }
                     }
-                    .frame(maxWidth: 210)
+                    .frame(maxWidth: 180)
                     Button { workspace.toggleSheetLayout() } label: {
                         Label(workspace.showSheetLayout ? "返回网格" : "版式预览",
                               systemImage: workspace.showSheetLayout ? "tablecells" : "doc.richtext")
@@ -331,6 +395,22 @@ private struct WorkbookView: View {
                     .disabled(workspace.showSheetLayout)
                     .popover(isPresented: $workspace.showSheetFilter, arrowEdge: .bottom) {
                         if let options = workspace.filterOptions { WorksheetFilterView(workspace: workspace, options: options) }
+                    }
+                    if !workspace.showSheetLayout {
+                        Menu("排序与行列") {
+                            Button("按 " + CellAddress.letters(workspace.address.column) + " 列排序…") { workspace.showSort = true }
+                            Divider()
+                            Button("在上方插入行") { workspace.changeSheet(.rows(workspace.address.row, 1)) }
+                            Button("在下方插入行") { workspace.changeSheet(.rows(workspace.address.row + 1, 1)) }
+                            Button("在左侧插入列") { workspace.changeSheet(.columns(workspace.address.column, 1)) }
+                            Button("在右侧插入列") { workspace.changeSheet(.columns(workspace.address.column + 1, 1)) }
+                            Divider()
+                            Button("删除第 \(workspace.address.row) 行") { workspace.changeSheet(.rows(workspace.address.row, -1)) }
+                            Button("删除 \(CellAddress.letters(workspace.address.column)) 列") { workspace.changeSheet(.columns(workspace.address.column, -1)) }
+                        }
+                        .fixedSize()
+                        .disabled(workspace.sheet?.canResize != true)
+                        .sheet(isPresented: $workspace.showSort) { SortSheet(workspace: workspace) }
                     }
                     if !workspace.showSheetLayout, workspace.sheet?.hasValueFilters == true {
                         Button("清除筛选") { workspace.clearSheetFilter() }
@@ -348,19 +428,15 @@ private struct WorkbookView: View {
                 .frame(height: 43)
                 Divider()
                 if workspace.showSheetLayout {
-                    if let document = workspace.preview, let index = workspace.sheetLayoutIndex {
-                        PDFCanvas(document: document, slideIndex: index,
-                                  accessibilityName: "工作表版式", workspace: workspace)
-                    } else if workspace.preview != nil {
-                        Text("这份文档无法将版式与当前工作表对应。")
-                            .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if let document = workspace.preview {
+                        PDFCanvas(document: document, accessibilityName: "工作表版式", workspace: workspace)
                     } else {
                         OfficePreview(workspace: workspace)
                     }
                 } else {
                     SheetGrid(workspace: workspace)
                     if workspace.sheet?.canResize == true {
-                        Text("拖列标右缘调列宽，拖行号下缘调行高")
+                        Text("双击编辑 · 拖右下角方块延伸数字、日期或公式 · ⌥ 拖动重复原值 · Delete 清空")
                             .font(.caption).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 13).padding(.vertical, 5)
@@ -391,7 +467,24 @@ private struct WorkbookSidebar: View {
                 }
                 if !workspace.showSheetLayout {
                     if workspace.showFind { Divider() }
-                    CellInspector(workspace: workspace)
+                    if workspace.selection.multiple {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(workspace.selection.label).font(.system(size: 19, weight: .semibold))
+                            Text("仅复制或清空可见单元格，保留原格式。")
+                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Button { workspace.copyCells() } label: { Label("复制选区  ⌘C", systemImage: "doc.on.doc") }
+                            Button { workspace.pasteCells() } label: { Label("粘贴到选区  ⌘V", systemImage: "clipboard") }
+                                .disabled(workspace.sheet?.hasActiveFilter == true)
+                            Button { workspace.clearCells() } label: { Label("清空内容  ⌫", systemImage: "delete.left") }
+                                .disabled(workspace.sheet?.canResize != true)
+                            Text("单个值可填满选区。粘贴整块表格时，也可先单击起始格。")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(18)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else {
+                        CellInspector(workspace: workspace)
+                    }
                 }
             }
         }
@@ -465,6 +558,53 @@ private struct WorkbookSearchResults: View {
     }
 }
 
+private struct SortSheet: View {
+    @ObservedObject var workspace: Workspace
+    @Environment(\.dismiss) private var dismiss
+    private final class Options: ObservableObject {
+        @Published var first = ""
+        @Published var last = ""
+        @Published var header = true
+        @Published var ascending = true
+    }
+    @StateObject private var options = Options()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("按 \(CellAddress.letters(workspace.address.column)) 列排序").font(.headline)
+            Text("所选行的所有列一起移动，空白排在最后。").foregroundStyle(.secondary)
+            HStack {
+                Text("从第")
+                TextField("起始行", text: $options.first).frame(width: 80)
+                Text("行到第")
+                TextField("结束行", text: $options.last).frame(width: 80)
+                Text("行")
+            }
+            Toggle("首行是表头，保持不动", isOn: $options.header)
+            Picker("顺序", selection: $options.ascending) {
+                Text("升序").tag(true)
+                Text("降序").tag(false)
+            }.pickerStyle(.segmented)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("排序") {
+                    guard let a = Int(options.first), let b = Int(options.last), (1...CellAddress.maxRow).contains(a) else { return }
+                    dismiss()
+                    workspace.changeSheet(.sort(first: a + (options.header ? 1 : 0), last: b, column: workspace.address.column, ascending: options.ascending))
+                }.keyboardShortcut(.defaultAction)
+                 .disabled(!(1...CellAddress.maxRow).contains(Int(options.first) ?? 0) || !(1...CellAddress.maxRow).contains(Int(options.last) ?? 0))
+            }
+        }
+        .padding(24)
+        .onAppear {
+            let filter = workspace.sheet?.savedFilterRange
+            options.first = String(filter?.first.row ?? 1)
+            options.last = String(filter?.last.row ?? workspace.sheet?.lastRow ?? 1)
+        }
+    }
+}
+
 private struct CellInspector: View {
     @ObservedObject var workspace: Workspace
 
@@ -475,7 +615,7 @@ private struct CellInspector: View {
                 .disabled(workspace.sheet?.hasActiveFilter == true)
                 .help("把当前单元格作为左上角。也可在网格里按 ⌘V。")
             if workspace.canEdit {
-                Picker("内容类型", selection: $workspace.draftKind) {
+                Picker("类型", selection: $workspace.draftKind) {
                     ForEach(CellKind.allCases, id: \.self) { kind in Text(kind.rawValue).tag(kind) }
                 }
                 .pickerStyle(.segmented)
@@ -491,7 +631,12 @@ private struct CellInspector: View {
 
             Group {
                 if workspace.canEdit {
-                    TextEditor(text: $workspace.draftText)
+                    TextEditor(text: Binding(get: { workspace.draftText }, set: { text in
+                        if text.hasPrefix("=") && !workspace.draftText.hasPrefix("=") { workspace.draftKind = .formula }
+                        workspace.draftText = text
+                    }))
+                        .id(workspace.draftID)
+                        .disableAutocorrection(true)
                         .font(.body)
                         .scrollContentBackground(.hidden)
                         .padding(5)
@@ -511,12 +656,21 @@ private struct CellInspector: View {
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor).opacity(0.65)))
 
             if workspace.canEdit {
+                if workspace.draftKind == .formula {
+                    Text(workspace.hasDraft || workspace.cellValue.formula == nil
+                         ? "以 = 开头，例如 =SUM(B2:B10)。清空并应用可移除公式。"
+                         : "结果  " + workspace.selectedGridText)
+                        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(4)
+                }
                 if workspace.draftKind == .number, !workspace.hasDraft, workspace.selectedGridText != workspace.draftText {
                     Text("表格显示 \(workspace.selectedGridText)").font(.caption).foregroundStyle(.secondary)
                 }
-                Button("应用修改", action: workspace.applyDraft)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!workspace.hasDraft)
+                HStack {
+                    Button("应用修改", action: workspace.applyDraft)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!workspace.hasDraft)
+                    if workspace.hasDraft { Button("取消") { workspace.undo() } }
+                }
             } else if let restriction = workspace.cellValue.restriction {
                 Text(restriction).font(.callout).foregroundStyle(.secondary)
             }
@@ -532,7 +686,7 @@ private struct CellInspector: View {
                     .font(.system(.callout, design: .monospaced))
                     .textSelection(.enabled)
                 Divider()
-                Text("已保存的结果").font(.caption).foregroundStyle(.secondary)
+                Text("计算结果").font(.caption).foregroundStyle(.secondary)
             }
             Text(workspace.selectedGridText.isEmpty ? "空白" : workspace.selectedGridText)
                 .textSelection(.enabled)
@@ -624,7 +778,20 @@ private struct PresentationView: View {
             .frame(width: 64)
             .background(Color(nsColor: .controlBackgroundColor))
             Divider()
-            OfficePreview(workspace: workspace, slideIndex: workspace.slidePreviewIndex)
+            if let canvas = workspace.slideCanvas {
+                VStack(spacing: 0) {
+                    SlidePaper(canvas: canvas).id(ObjectIdentifier(canvas))
+                        .allowsHitTesting(!workspace.hasDraft && !workspace.previewBusy)
+                        .overlay {
+                            if workspace.previewBusy { ProgressView("正在排版…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9)) }
+                        }
+                    Text(workspace.hasDraft ? "请先应用或取消右侧修改" : "点文字直接编辑 · 拖图片或边框移动 · 拖控制点调整大小")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                }
+            } else {
+                OfficePreview(workspace: workspace, slideIndex: workspace.slidePreviewIndex)
+            }
             Divider()
             VStack(alignment: .leading, spacing: 12) {
                 Text("幻灯片 \(workspace.index + 1)").font(.system(size: 19, weight: .semibold))
@@ -690,9 +857,12 @@ private struct PresentationView: View {
                         TextField("替换文字", text: $workspace.draftText)
                             .accessibilityLabel("替换文字")
                             .onSubmit(workspace.applyDraft)
-                        Button("应用修改", action: workspace.applyDraft).buttonStyle(.borderedProminent)
-                            .disabled(!workspace.hasDraft)
-                        Text("保存后刷新版面预览。").font(.caption).foregroundStyle(.secondary)
+                        HStack {
+                            Button("应用修改", action: workspace.applyDraft).buttonStyle(.borderedProminent)
+                                .disabled(!workspace.hasDraft)
+                            if workspace.hasDraft { Button("取消") { workspace.undo() } }
+                        }
+                        Text("⌘S 保存到原文件").font(.caption).foregroundStyle(.secondary)
                     } else {
                         Text("此文件带有数字签名。").font(.callout).foregroundStyle(.secondary)
                     }
@@ -764,5 +934,45 @@ private struct WordNavigation: View {
         }
         .frame(width: 162)
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+}
+
+private struct PaperNavigation: View {
+    @ObservedObject var workspace: Workspace
+    let canvas: WordCanvas
+
+    var body: some View {
+        VStack {
+            if !canvas.headings.isEmpty {
+                Picker("导航方式", selection: $workspace.showHeadings) {
+                    Text("页面").tag(false)
+                    Text("目录").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().padding(8)
+            }
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    if workspace.showHeadings && !canvas.headings.isEmpty {
+                        ForEach(canvas.headings) { item in
+                            Button { canvas.go(item.page) } label: {
+                                Text(item.title).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.leading, CGFloat(min(item.level, 4))*10+9)
+                            }
+                        }
+                    } else {
+                        ForEach(0..<workspace.wordPageCount, id: \.self) { i in
+                            Button { canvas.go(i+1) } label: {
+                                VStack {
+                                    if let pdf = workspace.preview, i < pdf.pageCount, let page = pdf.page(at: i) {
+                                        Image(nsImage: page.thumbnail(of: NSSize(width: 124, height: 156), for: .mediaBox))
+                                            .resizable().scaledToFit().frame(width: 124, height: 156)
+                                    }
+                                    Text("第 \(i+1) 页").foregroundStyle(i+1 == workspace.pdfPage ? accent : .secondary)
+                                }
+                            }
+                        }
+                    }
+                }.buttonStyle(.plain).padding(8)
+            }
+        }.frame(width: 162).background(Color(nsColor: .controlBackgroundColor))
     }
 }

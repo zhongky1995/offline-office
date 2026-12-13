@@ -39,6 +39,7 @@ struct CellAddress: Hashable {
 enum CellKind: String, CaseIterable {
     case text = "文字"
     case number = "数字"
+    case formula = "公式"
 }
 
 struct CellValue {
@@ -57,35 +58,44 @@ final class Workbook {
 
     let package: OfficePackage
     let sheets: [Sheet]
-    let sheetCount: Int
-    private let styles: SheetStyles
-    private let main: XMLDocument
-    private let mainPath: String
+    let allSheets: [Sheet]
+    let hasExternalLinks: Bool
+    let date1904: Bool
+    private var styles: SheetStyles
+    private var stylePath: String?
+    private let theme: XMLDocument?
+    private var styleUpdates: [String: XMLDocument] = [:]
+    let main: XMLDocument
+    let mainPath: String
     private var shared: [(String, Bool)] = []
-    private var loaded: [Int: Worksheet] = [:]
-    private var changed: Set<Int> = []
+    private var loaded: [String: Worksheet] = [:]
+    private var changed: Set<String> = []
     private var valuesChanged = false
     private var filterDefinitionsChanged: Set<Int> = []
 
-    init(_ url: URL) throws {
-        let archive = try OfficePackage(url)
+    convenience init(_ url: URL) throws { try self.init(package: OfficePackage(url)) }
+
+    init(package archive: OfficePackage) throws {
         package = archive
         mainPath = try package.mainPart(type: "xl")
         main = try package.xml(mainPath)
         let relationships = try package.relationships(for: mainPath)
+        hasExternalLinks = relationships.values.contains { $0.type.hasSuffix("/externalLink") }
         let declaredSheets = main.rootElement()?.child("sheets")?.namedChildren("sheet") ?? []
-        sheetCount = declaredSheets.count
-        sheets = declaredSheets.enumerated().compactMap { localIndex, node in
+        allSheets = declaredSheets.enumerated().compactMap { localIndex, node in
             guard let id = node.relationshipID, let relation = relationships[id],
-                  relation.type.hasSuffix("/worksheet"), node.attr("state").map({ $0 == "visible" }) ?? true else { return nil }
+                  relation.type.hasSuffix("/worksheet") else { return nil }
             return Sheet(name: node.attr("name") ?? "工作表", path: relation.path, localIndex: localIndex)
         }
+        sheets = allSheets.filter { declaredSheets[$0.localIndex].attr("state").map { $0 == "visible" } ?? true }
         guard !sheets.isEmpty else { throw OfficeError("工作簿中没有可打开的工作表。") }
         let stylePart = relationships.values.first { $0.type.hasSuffix("/styles") }
         let themePart = relationships.values.first { $0.type.hasSuffix("/theme") }
         let base1904 = ["1", "true"].contains(main.rootElement()?.child("workbookPr")?.attr("date1904") ?? "")
-        styles = SheetStyles(document: stylePart.flatMap { try? archive.xml($0.path) },
-                             theme: themePart.flatMap { try? archive.xml($0.path) }, date1904: base1904)
+        date1904 = base1904
+        stylePath = stylePart?.path
+        theme = themePart.flatMap { try? archive.xml($0.path) }
+        styles = SheetStyles(document: stylePart.flatMap { try? archive.xml($0.path) }, theme: theme, date1904: base1904)
         if let strings = relationships.values.first(where: { $0.type.hasSuffix("/sharedStrings") }) {
             let document = try package.xml(strings.path)
             shared = (document.rootElement()?.namedChildren("si") ?? []).map(Self.readString)
@@ -99,9 +109,13 @@ final class Workbook {
     }
 
     func worksheet(_ index: Int) throws -> Worksheet {
-        if let sheet = loaded[index] { return sheet }
-        let sheet = try Worksheet(document: package.xml(sheets[index].path), shared: shared, signed: package.signed, styles: styles)
-        loaded[index] = sheet
+        try worksheet(sheets[index])
+    }
+
+    func worksheet(_ reference: Sheet) throws -> Worksheet {
+        if let sheet = loaded[reference.path] { return sheet }
+        let sheet = try Worksheet(document: package.xml(reference.path), shared: shared, signed: package.signed, styles: styles)
+        loaded[reference.path] = sheet
         return sheet
     }
 
@@ -113,52 +127,147 @@ final class Workbook {
         }
     }
 
-    func edit(_ address: CellAddress, sheet index: Int, text: String, kind: CellKind) throws {
-        try worksheet(index).edit(address, text: text, kind: kind)
-        changed.insert(index)
+    func edit(_ address: CellAddress, sheet index: Int, text: String, kind: CellKind, replaceFormula: Bool = false) throws {
+        try worksheet(index).edit(address, text: text, kind: kind, replaceFormula: replaceFormula)
+        changed.insert(sheets[index].path)
         valuesChanged = true
     }
 
     func resizeRow(_ row: Int, to height: CGFloat, sheet index: Int) throws -> Bool {
         guard try worksheet(index).resizeRow(row, to: height) else { return false }
-        changed.insert(index)
+        changed.insert(sheets[index].path)
         return true
     }
 
     func resizeColumn(_ column: Int, to width: CGFloat, sheet index: Int) throws -> Bool {
         guard try worksheet(index).resizeColumn(column, to: width) else { return false }
-        changed.insert(index)
+        changed.insert(sheets[index].path)
         return true
     }
 
     func paste(_ text: String, at address: CellAddress, sheet index: Int) throws -> Int {
-        let count = try worksheet(index).paste(text, at: address)
+        try updateCells(GridSelection(address), pasting: GridBlock(text: text), sheet: index)
+    }
+
+    func updateCells(_ selection: GridSelection, pasting block: GridBlock?, sheet index: Int) throws -> Int {
+        let grid = try worksheet(index)
+        // Stage number-format changes before touching any values. A failed
+        // destination check must not leave a partially formatted selection.
+        var dateStyles: [(CellAddress, Int)] = []
+        var editor: SheetStyleEditor?
+        if let block, let stylePath, block.entries.contains(where: { $0.contains { $0.dateFormat != nil } }) {
+            try block.forEachTarget(in: selection) { address, entry in
+                guard let format = entry.dateFormat, !styles.isCalendarDate(grid.cellStyle(address).number) else { return }
+                if editor == nil {
+                    let original = try styleUpdates[stylePath] ?? package.xml(stylePath)
+                    editor = try SheetStyleEditor(original, change: .number(.date))
+                }
+                if let editor {
+                    let id = try editor.withNumberFormat(format, for: grid.styleIndex(address))
+                    dateStyles.append((address, id))
+                }
+            }
+        }
+        let count = try grid.updateCells(selection, pasting: block)
         if count > 0 {
-            changed.insert(index)
+            if let editor, let stylePath {
+                installStyles(editor.document, path: stylePath)
+                for (address, id) in dateStyles { grid.setStyle(id, at: address) }
+            }
+            changed.insert(sheets[index].path)
             valuesChanged = true
         }
         return count
     }
 
+    func format(_ selection: GridSelection, sheet index: Int, change: SheetFormat) throws -> Int {
+        let grid = try worksheet(index)
+        guard grid.canResize else { throw OfficeError("工作表受保护或工作簿已签名。") }
+        let cells = try selection.visible(in: grid)
+        var parts = styleUpdates
+        let path: String
+        let original: XMLDocument
+        if let stylePath {
+            path = stylePath
+            original = try parts[path] ?? package.xml(path)
+        } else {
+            // Minimal OOXML exports can omit the style part and both declarations.
+            let relPath = OfficePackage.relationshipPath(mainPath)
+            let rel = try package.xml(relPath)
+            let types = try package.xml("[Content_Types].xml")
+            guard let links = rel.rootElement(), let contents = types.rootElement(),
+                  let type = links.elements.compactMap({ $0.attr("Type") }).first(where: { $0.hasSuffix("/worksheet") }) else {
+                throw OfficeError("无法为此文件创建样式表。")
+            }
+            path = package.entries.contains("xl/styles.xml") ? "xl/styles-\(UUID().uuidString).xml" : "xl/styles.xml"
+            let link = links.newChild("Relationship")
+            link.setAttr("Id", "rId" + UUID().uuidString)
+            link.setAttr("Type", String(type.dropLast("worksheet".count)) + "styles")
+            link.setAttr("Target", "/" + path)
+            links.addChild(link)
+            let entry = contents.newChild("Override")
+            entry.setAttr("PartName", "/" + path)
+            entry.setAttr("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml")
+            contents.addChild(entry)
+            parts[relPath] = rel
+            parts["[Content_Types].xml"] = types
+            original = try SheetStyleEditor.standard(namespace: main.rootElement()?.uri ?? "")
+        }
+        let editor = try SheetStyleEditor(original, change: change)
+        var edits: [(CellAddress, Int)] = []
+        for row in cells {
+            for address in row {
+                let old = grid.styleIndex(address)
+                let next = try editor.index(for: old, address: address, in: selection)
+                if next != old { edits.append((address, next)) }
+            }
+        }
+        guard !edits.isEmpty else { return 0 }
+        styleUpdates = parts
+        installStyles(editor.document, path: path)
+        for (address, id) in edits { grid.setStyle(id, at: address) }
+        changed.insert(sheets[index].path)
+        return edits.count
+    }
+
+    private func installStyles(_ document: XMLDocument, path: String) {
+        styleUpdates[path] = document
+        stylePath = path
+        styles = SheetStyles(document: document, theme: theme, date1904: date1904)
+        for sheet in loaded.values { sheet.styles = styles }
+    }
+
     func filter(_ options: Worksheet.FilterOptions, values: Set<String>, sheet index: Int) throws {
         try worksheet(index).filter(options, values: values)
-        changed.insert(index)
+        changed.insert(sheets[index].path)
         filterDefinitionsChanged.insert(index)
     }
 
     func clearFilters(sheet index: Int) throws {
         try worksheet(index).clearValueFilters()
-        changed.insert(index)
+        changed.insert(sheets[index].path)
     }
 
     var previewParts: [String: Data] {
-        var parts: [String: Data] = [:]
-        for index in changed { parts[sheets[index].path] = loaded[index]?.document.xmlData }
-        return parts
+        package.snapshot(updating: updates.mapValues(\.xmlData)).parts
     }
 
-    func save() throws {
-        guard !changed.isEmpty, let root = main.rootElement() else { return }
+    func applyCalculation(_ updates: [String: Worksheet.Calculation]) throws {
+        let targets = try allSheets.compactMap { reference -> (String, Worksheet, Worksheet.Calculation)? in
+            guard let update = updates[reference.path] else { return nil }
+            return (reference.path, try worksheet(reference), update)
+        }
+        for (path, sheet, update) in targets where sheet.applyCalculation(update) { changed.insert(path) }
+    }
+
+    func printArea(for sheet: Sheet) -> String? {
+        main.rootElement()?.child("definedNames")?.namedChildren("definedName").first {
+            $0.attr("name") == "_xlnm.Print_Area" && $0.attr("localSheetId") == String(sheet.localIndex)
+        }?.stringValue
+    }
+
+    private var updates: [String: XMLDocument] {
+        guard let root = main.rootElement() else { return [:] }
         let followingCalculation = ["oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes",
                                     "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"]
         if valuesChanged {
@@ -178,8 +287,8 @@ final class Workbook {
                 root.insert(names, before: root.elements.first { following.contains($0.tag) })
             }
             for index in filterDefinitionsChanged {
-                guard let range = loaded[index]?.savedFilterRange else { continue }
                 let sheet = sheets[index]
+                guard let range = loaded[sheet.path]?.savedFilterRange else { continue }
                 let key = "_xlnm._FilterDatabase"
                 let localIndex = String(sheet.localIndex)
                 let existing = names.namedChildren("definedName").first {
@@ -194,12 +303,17 @@ final class Workbook {
                 if existing == nil { names.addChild(name) }
             }
         }
-        var updates: [String: XMLDocument] = [:]
+        var updates = styleUpdates
         if valuesChanged || !filterDefinitionsChanged.isEmpty { updates[mainPath] = main }
-        for index in changed {
-            updates[sheets[index].path] = loaded[index]?.document
+        for path in changed {
+            updates[path] = loaded[path]?.document
         }
+        return updates
+    }
+
+    func save() throws {
         try package.save(updates)
+        styleUpdates.removeAll()
         changed.removeAll()
         filterDefinitionsChanged.removeAll()
         valuesChanged = false
@@ -234,16 +348,20 @@ final class Worksheet {
     }
 
     let document: XMLDocument
-    private let root: XMLElement
+    fileprivate let root: XMLElement
     private let sheetData: XMLElement
     private let shared: [(String, Bool)]
     private var rows: [Int: XMLElement] = [:]
     private var cells: [CellAddress: XMLElement] = [:]
-    private var merges: [(CellAddress, CellAddress)] = []
+    private(set) var frozen: SheetFreeze = .none
+    private(set) var merges: [(CellAddress, CellAddress)] = [] {
+        didSet { mergeIndex = nil }
+    }
+    private var mergeIndex: [(range: GridSelection, lastRow: Int)]?
     private var formulaRanges: [(CellAddress, CellAddress)] = []
     private let signed: Bool
     private let protectedSheet: Bool
-    private let styles: SheetStyles
+    fileprivate(set) var styles: SheetStyles
     private let defaultHeight: CGFloat
     private let defaultWidth: CGFloat
     private var columns: [ColumnLayout]
@@ -308,6 +426,7 @@ final class Worksheet {
         merges = (root.child("mergeCells")?.namedChildren("mergeCell") ?? []).compactMap {
             $0.attr("ref").flatMap(Self.range)
         }
+        frozen = readFreeze()
         loadFilters()
     }
 
@@ -344,7 +463,7 @@ final class Worksheet {
     private func checkFilterSupport() throws {
         guard !signed, !protectedSheet else { throw OfficeError("工作表已受保护，无法保存筛选。") }
         guard !hasAdvancedFilter, root.child("tableParts") == nil else {
-            throw OfficeError("此工作表使用结构化表或高级筛选，请在 LibreOffice 中处理。")
+            throw OfficeError("暂不支持修改结构化表或高级筛选。")
         }
     }
 
@@ -365,11 +484,11 @@ final class Worksheet {
             range = inferred
         }
         guard range.columns.contains(address.column) else { throw OfficeError("请选中筛选范围中的一列。") }
-        guard range.rows.count <= 50_000 else { throw OfficeError("此筛选范围超过 50,000 行，请在 LibreOffice 中处理。") }
+        guard range.rows.count <= 50_000 else { throw OfficeError("请将筛选范围缩小至 50,000 行以内。") }
         var unique = Set<String>()
         for row in (range.first.row + 1)...range.last.row {
             unique.insert(display(CellAddress(row: row, column: address.column)))
-            guard unique.count <= 1_000 else { throw OfficeError("此列有超过 1,000 个不同值，请在 LibreOffice 中筛选。") }
+            guard unique.count <= 1_000 else { throw OfficeError("此列有超过 1,000 个不同值，请缩小筛选范围。") }
         }
         let existing = filterValues[address.column]
         if let existing { unique.formUnion(existing) }
@@ -463,33 +582,46 @@ final class Worksheet {
         hiddenRows.isEmpty ? nil : (1...limit).filter { !hiddenRows.contains($0) }
     }
 
-    func paste(_ text: String, at origin: CellAddress) throws -> Int {
-        let input = try ClipboardGrid.rows(from: text)
-        guard !hasActiveFilter else { throw OfficeError("请清除筛选后再批量粘贴，以免覆盖未显示的单元格。") }
-        var cellsToEdit: [(CellAddress, String, CellKind)] = []
-        for (rowOffset, row) in input.enumerated() {
-            for (colOffset, value) in row.enumerated() {
-                let target = CellAddress(row: origin.row + rowOffset, column: origin.column + colOffset)
-                let kind = ClipboardGrid.kind(for: value)
+    // Validate the entire destination before changing any XML. Clearing leaves
+    // the existing style and row/column structure in place.
+    func updateCells(_ selection: GridSelection, pasting block: GridBlock?) throws -> Int {
+        var edits: [(CellAddress, String, CellKind)] = []
+        if let block {
+            guard !hasActiveFilter else { throw OfficeError("请清除筛选后再批量粘贴，以免覆盖未显示的单元格。") }
+            try block.forEachTarget(in: selection) { target, entry in
                 do {
-                    try validate(target, text: value, kind: kind)
+                    let text = try entry.source.map { try SheetChange.copiedFormula(entry.text, from: $0, to: target) } ?? entry.text
+                    try validate(target, text: text, kind: entry.kind)
                     guard !isHidden(target.row), !isColumnHidden(target.column) else {
                         throw OfficeError("目标行或列已隐藏。")
                     }
                     guard !merges.contains(where: { contains(target, in: $0) }) else {
                         throw OfficeError("批量粘贴区域不能经过合并单元格。")
                     }
+                    if !text.isEmpty || cells[target] != nil { edits.append((target, text, entry.kind)) }
                 } catch {
                     throw OfficeError("无法粘贴到 \(target.label) · \(error.localizedDescription)")
                 }
-                cellsToEdit.append((target, value, kind))
+            }
+        } else {
+            for row in try selection.visible(in: self) {
+                for target in row {
+                    if selection.multiple, merges.contains(where: { contains(target, in: $0) }) {
+                        throw OfficeError("选区经过合并单元格，请单独清空合并区域的左上角。")
+                    }
+                    guard cells[target] != nil else { continue }
+                    let old = value(target)
+                    if let restriction = old.restriction { throw OfficeError("\(target.label) · \(restriction)") }
+                    if old.formula != nil || !old.text.isEmpty { edits.append((target, "", .text)) }
+                }
             }
         }
-        for (target, value, kind) in cellsToEdit { write(target, text: value, kind: kind) }
-        return cellsToEdit.count
+        for (target, text, kind) in edits { write(target, text: text, kind: kind) }
+        if !edits.isEmpty && hasValueFilters { applyVisibility() }
+        return edits.count
     }
 
-    private static func range(_ value: String) -> (CellAddress, CellAddress)? {
+    static func range(_ value: String) -> (CellAddress, CellAddress)? {
         let pieces = value.split(separator: ":")
         guard let first = pieces.first.flatMap({ CellAddress(String($0)) }),
               let last = pieces.last.flatMap({ CellAddress(String($0)) }) else { return nil }
@@ -617,11 +749,25 @@ final class Worksheet {
         return true
     }
 
-    func cellStyle(_ address: CellAddress) -> SheetCellStyle {
+    fileprivate func setStyle(_ index: Int, at address: CellAddress) {
+        let cell = cells[address] ?? createCell(address)
+        cell.setAttr("s", String(index))
+        extendDimension(to: address)
+    }
+
+    fileprivate func styleIndex(_ address: CellAddress) -> Int {
         let row = rows[address.row]
         let rowStyle = row?.attr("customFormat") == "0" ? nil : row?.attr("s").flatMap(Int.init)
         let cellStyle = cells[address]?.attr("s").flatMap(Int.init)
-        return styles.style(cellStyle ?? rowStyle ?? column(address.column)?.style ?? 0)
+        return cellStyle ?? rowStyle ?? column(address.column)?.style ?? 0
+    }
+
+    func cellStyle(_ address: CellAddress) -> SheetCellStyle {
+        styles.style(styleIndex(address))
+    }
+
+    func numberFormat(_ address: CellAddress) -> SheetFormat.Number? {
+        styles.numberFormat(cellStyle(address).number)
     }
 
     func gridDisplay(_ address: CellAddress, style: SheetCellStyle) -> (text: String, rightAligned: Bool) {
@@ -630,6 +776,112 @@ final class Worksheet {
         if cell?.attr("t") == "b" { return (value.text == "1" ? "TRUE" : "FALSE", false) }
         let number = value.kind == .number
         return (number ? styles.format(value.text, number: style.number) : value.text, number)
+    }
+
+    struct FormulaCache: Equatable {
+        let type: String?
+        let value: String?
+
+        static let empty = Self(type: nil, value: nil)
+    }
+
+    struct Calculation {
+        var values: [CellAddress: FormulaCache] = [:]
+        var arrayReferences: [CellAddress: String] = [:]
+    }
+
+    var layoutCells: Dictionary<CellAddress, XMLElement>.Keys { cells.keys }
+
+    var formulaCells: [CellAddress] { cells.keys.filter { cells[$0]?.child("f") != nil } }
+
+    func calculatedValues(from output: Worksheet, formulas: [CellAddress]) throws -> Calculation {
+        let unsupported = OfficeError("工作簿包含暂不支持的公式或数组，已保留原公式结果。")
+        var result = Calculation()
+        for address in formulas {
+            guard let source = cells[address], let formula = source.child("f"),
+                  let calculated = output.cells[address], let outputFormula = calculated.child("f"),
+                  formula.attr("t") != "dataTable" else { throw unsupported }
+            let cache = output.formulaCache(calculated)
+            guard cache.value != nil, cache.type != "e" || Self.supportedFormulaErrors.contains(cache.value ?? "") else {
+                throw unsupported
+            }
+            result.values[address] = cache
+            guard formula.attr("t") == "array" || outputFormula.attr("t") == "array" else { continue }
+            guard formula.attr("t") == "array", let originalRef = formula.attr("ref"),
+                  let original = Self.range(originalRef), original.0 == address else { throw unsupported }
+            let newRef = outputFormula.attr("ref") ?? address.label
+            guard let current = Self.range(newRef), current.0 == address,
+                  original.1.row >= address.row, original.1.column >= address.column,
+                  current.1.row >= address.row, current.1.column >= address.column,
+                  newRef == originalRef || (source.attr("cm") != nil && calculated.attr("cm") != nil)
+            else { throw unsupported }
+            if newRef != originalRef { result.arrayReferences[address] = newRef }
+            for (member, existing) in cells
+                where member != address && contains(member, in: original)
+                && (!contains(member, in: current) || output.cells[member] == nil) {
+                guard existing.child("f") == nil, existing.attr("cm") == nil, existing.attr("vm") == nil else {
+                    throw unsupported
+                }
+                result.values[member] = .empty
+            }
+            for (member, calculated) in output.cells where member != address && contains(member, in: current) {
+                let existing = cells[member]
+                let insideOriginal = contains(member, in: original)
+                guard calculated.child("f") == nil, existing?.child("f") == nil,
+                      existing?.attr("cm") == nil, existing?.attr("vm") == nil,
+                      insideOriginal || formulaCache(existing) == .empty,
+                      insideOriginal || !merges.contains(where: { contains(member, in: $0) }) else { throw unsupported }
+                let cached = output.formulaCache(calculated)
+                guard cached.type != "e" || Self.supportedFormulaErrors.contains(cached.value ?? "") else {
+                    throw unsupported
+                }
+                result.values[member] = cached
+            }
+        }
+        return result
+    }
+
+    private static let supportedFormulaErrors = Set(["#DIV/0!", "#N/A", "#NULL!", "#NUM!", "#REF!", "#VALUE!", "#SPILL!", "#CALC!"])
+
+    private func formulaCache(_ cell: XMLElement?) -> FormulaCache {
+        guard let cell else { return .empty }
+        switch cell.attr("t") {
+        case "s", "inlineStr": return FormulaCache(type: "str", value: contents(cell).text)
+        case "str", "b", "e", "d": return FormulaCache(type: cell.attr("t"), value: cell.child("v")?.stringValue)
+        default:
+            guard let value = cell.child("v")?.stringValue else { return .empty }
+            return FormulaCache(type: nil, value: value)
+        }
+    }
+
+    @discardableResult
+    func applyCalculation(_ calculation: Calculation) -> Bool {
+        var changed = false
+        let values = calculation.values.sorted {
+            $0.key.row == $1.key.row ? $0.key.column < $1.key.column : $0.key.row < $1.key.row
+        }
+        for (address, cache) in values where formulaCache(cells[address]) != cache {
+            let cell = cells[address] ?? createCell(address)
+            cell.child("v")?.detach()
+            cell.child("is")?.detach()
+            if let type = cache.type { cell.setAttr("t", type) }
+            else { cell.removeAttribute(forName: "t") }
+            if let value = cache.value {
+                let node = cell.newChild("v")
+                node.setText(value)
+                cell.insert(node, before: cell.child("extLst"))
+                extendDimension(to: address)
+            }
+            changed = true
+        }
+        if !calculation.arrayReferences.isEmpty {
+            for (address, reference) in calculation.arrayReferences {
+                cells[address]?.child("f")?.setAttr("ref", reference)
+            }
+            formulaRanges = cells.values.compactMap { $0.child("f")?.attr("ref").flatMap(Self.range) }
+            changed = true
+        }
+        return changed
     }
 
     func search(_ query: String, limit: Int) -> [(CellAddress, String)] {
@@ -664,13 +916,16 @@ final class Worksheet {
         var value = contents(cell)
         if signed { value.restriction = "工作簿带有数字签名。" }
         else if protectedSheet { value.restriction = "此工作表已受保护。" }
-        else if value.formula != nil { value.restriction = "公式单元格可查看，编辑请用 LibreOffice。" }
+        else if let f = cell?.child("f"), (f.attr("t") ?? "normal") != "normal" || f.attr("ref") != nil {
+            value.restriction = "共享、数组或数据表公式只读。"
+        }
         else if cell?.attr("cm") != nil || cell?.attr("vm") != nil ||
                     formulaRanges.contains(where: { contains(address, in: $0) }) {
             value.restriction = "此单元格属于公式区域或含专用元数据。"
         } else if merges.contains(where: { address != $0.0 && contains(address, in: $0) }) {
             value.restriction = "请修改合并单元格的左上角。"
         }
+        else if value.formula != nil { value.restriction = nil }
         return value
     }
 
@@ -679,17 +934,20 @@ final class Worksheet {
             && Double(value)?.isFinite == true
     }
 
-    func edit(_ address: CellAddress, text: String, kind: CellKind) throws {
-        try validate(address, text: text, kind: kind)
+    func edit(_ address: CellAddress, text: String, kind: CellKind, replaceFormula: Bool = false) throws {
+        try validate(address, text: text, kind: kind, replaceFormula: replaceFormula)
         write(address, text: text, kind: kind)
         if hasValueFilters { applyVisibility() }
     }
 
-    private func validate(_ address: CellAddress, text: String, kind: CellKind) throws {
+    private func validate(_ address: CellAddress, text: String, kind: CellKind, replaceFormula: Bool = false) throws {
         guard (1...CellAddress.maxRow).contains(address.row), (1...CellAddress.maxColumn).contains(address.column) else {
             throw OfficeError("超出工作表范围。")
         }
-        if let restriction = value(address).restriction { throw OfficeError(restriction) }
+        let previous = value(address)
+        if let restriction = previous.restriction { throw OfficeError(restriction) }
+        if previous.formula != nil && kind != .formula && !replaceFormula { throw OfficeError("请先在公式模式中清空原公式。") }
+        if kind == .formula && !text.isEmpty { try FormulaEdit.validate(text) }
         guard text.utf16.count <= 32_767, !text.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else {
             throw OfficeError("内容过长或含不受支持的字符。")
         }
@@ -700,11 +958,16 @@ final class Worksheet {
 
     private func write(_ address: CellAddress, text: String, kind: CellKind) {
         let cell = cells[address] ?? createCell(address)
+        cell.child("f")?.detach()
         cell.child("v")?.detach()
         cell.child("is")?.detach()
         cell.removeAttribute(forName: "t")
         if !text.isEmpty {
-            if kind == .text {
+            if kind == .formula {
+                let formula = cell.newChild("f")
+                formula.stringValue = String(text.dropFirst())
+                cell.insert(formula, before: cell.child("extLst"))
+            } else if kind == .text {
                 cell.setAttr("t", "inlineStr")
                 let inline = cell.newChild("is")
                 let node = cell.newChild("t")
@@ -717,6 +980,10 @@ final class Worksheet {
                 cell.insert(node, before: cell.child("extLst"))
             }
         }
+        extendDimension(to: address)
+    }
+
+    private func extendDimension(to address: CellAddress) {
         if let dimension = root.child("dimension"),
            let range = dimension.attr("ref").flatMap(Self.range) {
             let first = CellAddress(row: min(address.row, range.0.row), column: min(address.column, range.0.column))
@@ -754,5 +1021,229 @@ final class Worksheet {
         row.insert(cell, before: later)
         cells[address] = cell
         return cell
+    }
+}
+
+struct SheetFreeze: Equatable {
+    let rows: Int
+    let columns: Int
+
+    init(rows: Int = 0, columns: Int = 0) {
+        self.rows = rows
+        self.columns = columns
+    }
+
+    init(before address: CellAddress) {
+        self.init(rows: address.row - 1, columns: address.column - 1)
+    }
+
+    static let none = SheetFreeze()
+    static let row = SheetFreeze(rows: 1)
+    static let column = SheetFreeze(columns: 1)
+    static let both = SheetFreeze(rows: 1, columns: 1)
+    var isEmpty: Bool { self == .none }
+    var boundary: CellAddress { CellAddress(row: rows + 1, column: columns + 1) }
+
+    var summary: String {
+        var parts = [String]()
+        if rows > 0 { parts.append(rows == 1 ? "首行" : "前 \(rows) 行") }
+        if columns > 0 { parts.append(columns == 1 ? "首列" : "前 \(columns) 列") }
+        return parts.joined(separator: "和")
+    }
+}
+
+extension GridSelection {
+    var first: CellAddress { CellAddress(row: rows.lowerBound, column: columns.lowerBound) }
+    var last: CellAddress { CellAddress(row: rows.upperBound, column: columns.upperBound) }
+    func intersects(_ other: GridSelection) -> Bool {
+        rows.overlaps(other.rows) && columns.overlaps(other.columns)
+    }
+}
+
+extension Workbook {
+    @discardableResult
+    func freeze(_ options: SheetFreeze, sheet index: Int) throws -> Bool {
+        let grid = try worksheet(index)
+        guard try grid.setFreeze(options) else { return false }
+        changed.insert(sheets[index].path)
+        return true
+    }
+
+    func merge(_ area: GridSelection, sheet index: Int) throws {
+        let grid = try worksheet(index)
+        if let tables = grid.root.child("tableParts") {
+            let relations = try package.relationships(for: sheets[index].path)
+            for table in tables.namedChildren("tablePart") {
+                guard let id = table.relationshipID, let link = relations[id],
+                      let ref = try package.xml(link.path).rootElement()?.attr("ref").flatMap(Worksheet.range),
+                      !area.intersects(GridSelection(ref.0, ref.1)) else {
+                    throw OfficeError("合并区域不能与结构化表格重叠。")
+                }
+            }
+        }
+        try grid.merge(area)
+        changed.insert(sheets[index].path)
+    }
+
+    @discardableResult
+    func unmerge(_ area: GridSelection, sheet index: Int) throws -> Int {
+        let count = try worksheet(index).unmerge(area)
+        if count > 0 { changed.insert(sheets[index].path) }
+        return count
+    }
+}
+
+extension Worksheet {
+    private var primaryView: XMLElement? {
+        let views = root.child("sheetViews")?.namedChildren("sheetView") ?? []
+        return views.first { $0.attr("workbookViewId") == "0" } ?? views.first
+    }
+
+    private func readFreeze() -> SheetFreeze {
+        guard let pane = primaryView?.child("pane"), ["frozen", "frozenSplit"].contains(pane.attr("state")) else { return .none }
+        func count(_ key: String, limit: Int) -> Int {
+            guard let value = pane.attr(key).flatMap(Double.init), let n = Int(exactly: value),
+                  (1..<limit).contains(n) else { return 0 }
+            return n
+        }
+        return SheetFreeze(rows: count("ySplit", limit: CellAddress.maxRow),
+                           columns: count("xSplit", limit: CellAddress.maxColumn))
+    }
+
+    fileprivate func setFreeze(_ options: SheetFreeze) throws -> Bool {
+        guard canResize else { throw OfficeError("工作表受保护或工作簿已签名。") }
+        guard (0..<CellAddress.maxRow).contains(options.rows), (0..<CellAddress.maxColumn).contains(options.columns)
+        else { throw OfficeError("冻结范围超出工作表。") }
+        if options == frozen { return false }
+        let views = root.child("sheetViews") ?? root.newChild("sheetViews")
+        if views.parent == nil {
+            root.insert(views, before: root.elements.first { !["sheetPr", "dimension"].contains($0.tag) })
+        }
+        let view = primaryView ?? views.newChild("sheetView")
+        if view.parent == nil {
+            view.setAttr("workbookViewId", "0")
+            views.insert(view, before: views.child("extLst"))
+        }
+        view.child("pane")?.detach()
+        for old in view.namedChildren("selection") { old.detach() }
+        view.removeAttribute(forName: "topLeftCell")
+        let row = options.rows > 0, col = options.columns > 0
+        let boundary = options.boundary
+        let active = row && col ? "bottomRight" : row ? "bottomLeft" : "topRight"
+        var nodes: [XMLElement] = []
+        if !options.isEmpty {
+            let pane = view.newChild("pane")
+            if col { pane.setAttr("xSplit", String(options.columns)) }
+            if row { pane.setAttr("ySplit", String(options.rows)) }
+            pane.setAttr("topLeftCell", boundary.label)
+            pane.setAttr("state", "frozen")
+            pane.setAttr("activePane", active)
+            nodes.append(pane)
+            for (name, address) in [("topRight", CellAddress(row: 1, column: boundary.column).label),
+                                    ("bottomLeft", CellAddress(row: boundary.row, column: 1).label),
+                                    ("bottomRight", boundary.label)]
+                where (row && col) || name == active {
+                let selection = view.newChild("selection")
+                selection.setAttr("pane", name)
+                selection.setAttr("activeCell", address)
+                selection.setAttr("sqref", address)
+                nodes.append(selection)
+            }
+        }
+        for node in nodes.reversed() { view.insert(node, before: view.elements.first) }
+        frozen = options
+        return true
+    }
+
+    // Index ranges rather than expanding large merged rectangles into cells.
+    // The running maximum keeps merges that start above the viewport searchable.
+    func mergedRanges(in rows: ClosedRange<Int>) -> [GridSelection] {
+        guard !merges.isEmpty else { return [] }
+        if mergeIndex == nil {
+            var end = 0
+            mergeIndex = merges.map { GridSelection($0.0, $0.1) }
+                .sorted { $0.rows.lowerBound < $1.rows.lowerBound }.map { area in
+                    end = max(end, area.rows.upperBound)
+                    return (area, end)
+                }
+        }
+        guard let index = mergeIndex else { return [] }
+        var low = 0, high = index.count
+        while low < high {
+            let mid = (low + high) / 2
+            if index[mid].lastRow < rows.lowerBound { low = mid + 1 } else { high = mid }
+        }
+        var result: [GridSelection] = []
+        for item in index[low...] {
+            if item.range.rows.lowerBound > rows.upperBound { break }
+            if item.range.rows.upperBound >= rows.lowerBound { result.append(item.range) }
+        }
+        return result
+    }
+
+    func mergedRange(at address: CellAddress) -> GridSelection? {
+        mergedRanges(in: address.row...address.row).first { $0.contains(address) }
+    }
+
+    func intersectsMerge(_ area: GridSelection) -> Bool {
+        mergedRanges(in: area.rows).contains { area.intersects($0) }
+    }
+
+    fileprivate func merge(_ area: GridSelection) throws {
+        guard canResize else { throw OfficeError("工作表受保护或工作簿已签名。") }
+        guard area.multiple else { throw OfficeError("请先拖选两个或更多单元格。") }
+        try GridBlock.checkSize(area.rows.count * area.columns.count)
+        guard !intersectsMerge(area) else { throw OfficeError("选区与已有合并区域重叠，请先取消合并。") }
+        guard !area.rows.contains(where: isHidden), !area.columns.contains(where: isColumnHidden) else {
+            throw OfficeError("合并区域不能跨过隐藏行列。")
+        }
+        if let filter = savedFilterRange, area.rows.contains(filter.first.row), area.columns.overlaps(filter.columns) {
+            throw OfficeError("合并区域不能覆盖筛选表头。")
+        }
+        guard !formulaRanges.contains(where: { area.intersects(GridSelection($0.0, $0.1)) }) else {
+            throw OfficeError("合并区域不能覆盖数组公式。")
+        }
+        for row in area.rows {
+            for col in area.columns {
+                let address = CellAddress(row: row, column: col)
+                guard let cell = cells[address] else { continue }
+                if let f = cell.child("f"), (f.attr("t") ?? "normal") != "normal" {
+                    throw OfficeError("\(address.label) 是特殊公式，无法合并。")
+                }
+                if cell.attr("cm") != nil || cell.attr("vm") != nil { throw OfficeError("\(address.label) 含专用数据，无法合并。") }
+                if address != area.first && (cell.child("f") != nil || cell.child("is") != nil || cell.child("v") != nil) {
+                    throw OfficeError("\(address.label) 已有内容。请先将要保留的内容移到 \(area.first.label)，再合并。")
+                }
+            }
+        }
+        let group = root.child("mergeCells") ?? root.newChild("mergeCells")
+        if group.parent == nil {
+            let earlier = ["sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr",
+                           "sheetProtection", "protectedRanges", "scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews"]
+            root.insert(group, before: root.elements.first { !earlier.contains($0.tag) })
+        }
+        let node = group.newChild("mergeCell")
+        node.setAttr("ref", area.label)
+        group.addChild(node)
+        group.setAttr("count", String(group.namedChildren("mergeCell").count))
+        merges.append((area.first, area.last))
+        extendDimension(to: area.first)
+        extendDimension(to: area.last)
+    }
+
+    fileprivate func unmerge(_ area: GridSelection) throws -> Int {
+        guard canResize else { throw OfficeError("工作表受保护或工作簿已签名。") }
+        guard let group = root.child("mergeCells") else { return 0 }
+        let matches = group.namedChildren("mergeCell").filter { node in
+            guard let ref = node.attr("ref").flatMap(Self.range) else { return false }
+            return area.intersects(GridSelection(ref.0, ref.1))
+        }
+        guard !matches.isEmpty else { return 0 }
+        for node in matches { node.detach() }
+        let remaining = group.namedChildren("mergeCell")
+        if remaining.isEmpty { group.detach() }
+        else { group.setAttr("count", String(remaining.count)) }
+        merges = remaining.compactMap { $0.attr("ref").flatMap(Self.range) }
+        return matches.count
     }
 }

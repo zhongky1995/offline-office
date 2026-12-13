@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 final class WordDocument {
@@ -208,15 +209,17 @@ final class WordDocument {
         }
     }
 
-    var previewParts: [String: Data] { [path: document.xmlData] }
+    var previewSnapshot: OfficePackage.Snapshot { package.snapshot(updating: [path: document.xmlData]) }
 
-    private let package: OfficePackage
+    let package: OfficePackage
     private let path: String
     private let document: XMLDocument
     private let body: XMLElement
 
-    init(_ url: URL) throws {
-        package = try OfficePackage(url)
+    convenience init(_ url: URL) throws { try self.init(package: OfficePackage(url)) }
+
+    init(package archive: OfficePackage) throws {
+        package = archive
         guard !package.signed else { throw OfficeError("带数字签名的 Word 文档可阅读，正文替换受限。") }
         path = try package.mainPart(type: "word")
         document = try package.xml(path)
@@ -230,7 +233,7 @@ final class WordDocument {
             let protected = root?.child("documentProtection")?.attributeValue("enforcement").map(flags.contains) ?? false
             let tracked = root?.child("trackRevisions").map { flags.contains($0.attributeValue("val") ?? "1") } ?? false
             guard !protected, !tracked, root?.child("writeProtection") == nil else {
-                throw OfficeError("该文档启用了保护或修订。请在 LibreOffice 中编辑。")
+                throw OfficeError("该文档启用了保护或修订，仅支持阅读。")
             }
         }
     }
@@ -315,5 +318,156 @@ private extension XMLElement {
 
     func hasDescendant(_ name: String) -> Bool {
         tag == name || elements.contains { $0.hasDescendant(name) }
+    }
+}
+
+// The cursor view uses UTF-16 offsets, like AppKit. Keep a direct link to each
+// paragraph so repeated text, split runs and tables never require a text search.
+extension WordDocument {
+    struct CursorPage {
+        struct Line {
+            let paragraph: XMLElement
+            let range: NSRange
+            let editable: Bool
+        }
+        let text: NSMutableAttributedString
+        var lines: [Line]
+
+        // Common typing only changes one paragraph. Avoid re-reading the
+        // entire XML tree and resolving every font for each keystroke.
+        mutating func applyInline(_ replacement: String, range: NSRange) -> Bool {
+            guard !replacement.contains("\n"),
+                  let i = lines.firstIndex(where: { NSMaxRange($0.range) >= range.location }),
+                  NSMaxRange(range) <= NSMaxRange(lines[i].range) else { return false }
+            text.replaceCharacters(in: range, with: replacement)
+            let delta = replacement.utf16.count - range.length
+            if delta != 0 {
+                for n in i..<lines.count {
+                    let line = lines[n]
+                    var r = line.range
+                    if n == i { r.length += delta } else { r.location += delta }
+                    lines[n] = Line(paragraph: line.paragraph, range: r, editable: line.editable)
+                }
+            }
+            return true
+        }
+    }
+
+    var mainPart: String { path }
+    var documentXML: String { document.xmlString }
+
+    func format(_ format: Format, range: NSRange, in page: CursorPage) throws {
+        guard let line = page.lines.first(where: { $0.editable && $0.range.location <= range.location &&
+            NSMaxRange($0.range) >= NSMaxRange(range) }), range.length > 0 else {
+            throw OfficeError("请在一个普通段落内选中文字。")
+        }
+        let nodes = line.paragraph.namedChildren("r").flatMap { $0.namedChildren("t") }
+        let local = NSRange(location: range.location - line.range.location, length: range.length)
+        try apply(format, to: Match(nodes: nodes, range: local, context: ""))
+    }
+
+    func cursorPage() -> CursorPage {
+        let text = NSMutableAttributedString()
+        var lines: [CursorPage.Line] = []
+        var fields = 0
+        func walk(_ node: XMLElement, allowed: Bool) {
+            if node.tag == "fldChar" {
+                switch node.attributeValue("fldCharType") {
+                case "begin": fields += 1
+                case "end": fields = max(0, fields - 1)
+                default: break
+                }
+            }
+            if node.tag != "p" {
+                let supported = allowed && ["body", "tbl", "tr", "tc"].contains(node.tag)
+                for child in node.elements { walk(child, allowed: supported) }
+                return
+            }
+            let insideField = fields > 0
+            func markers(_ n: XMLElement) {
+                if n.tag == "fldChar" { walk(n, allowed: false); return }
+                for c in n.elements { markers(c) }
+            }
+            markers(node)
+            let ordinary = allowed && !insideField && node.elements.allSatisfy { run in
+                if ["pPr", "proofErr", "bookmarkStart", "bookmarkEnd"].contains(run.tag) { return true }
+                return run.tag == "r" && run.child("rPr")?.child("vanish") == nil &&
+                    run.child("rPr")?.child("webHidden") == nil &&
+                    run.elements.allSatisfy { ["rPr", "t"].contains($0.tag) }
+            }
+            if !lines.isEmpty { text.append(NSAttributedString(string: "\n")) }
+            let start = text.length
+            let value = node.namedChildren("r").map(Self.contents).joined()
+            text.append(NSAttributedString(string: value))
+            lines.append(.init(paragraph: node, range: NSRange(location: start, length: text.length - start), editable: ordinary))
+        }
+        walk(body, allowed: true)
+        return CursorPage(text: text, lines: lines)
+    }
+
+    func type(_ replacement: String, range: NSRange, in page: CursorPage) throws {
+        let unsupported = OfficeError("请在普通正文或同一个表格单元格内编辑，避开图片、域和特殊段落。")
+        let lines = page.lines
+        guard range.location >= 0, NSMaxRange(range) <= page.text.length,
+              let first = lines.firstIndex(where: { NSMaxRange($0.range) >= range.location }),
+              let last = lines.firstIndex(where: { NSMaxRange($0.range) >= NSMaxRange(range) }),
+              lines[first...last].allSatisfy(\.editable),
+              !replacement.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10].contains($0.value) }) else { throw unsupported }
+        let a = lines[first].paragraph, b = lines[last].paragraph
+        let start = range.location - lines[first].range.location
+        let end = NSMaxRange(range) - lines[last].range.location
+        let pieces = replacement.components(separatedBy: "\n")
+        let runs = a.namedChildren("r")
+        let tail = b.namedChildren("r")
+        func locate(_ pos: Int, _ list: [XMLElement], preferNext: Bool) -> (Int, Int) {
+            var remaining = pos
+            for (i, run) in list.enumerated() {
+                let size = Self.contents(of: run).utf16.count
+                if remaining < size || (remaining == size && (!preferNext || i == list.count - 1)) { return (i, remaining) }
+                remaining -= size
+            }
+            return (0, 0)
+        }
+        let (i, left) = locate(start, runs, preferNext: range.length > 0)
+        let (j, right) = locate(end, tail, preferNext: false)
+        func run(_ value: String, like source: XMLElement?) -> XMLElement {
+            let item = a.newChild("r")
+            if let props = source?.child("rPr") { item.addChild(props.copy() as! XMLElement) }
+            Self.setContents(value, in: item)
+            return item
+        }
+        let prefix = runs.isEmpty ? "" : (Self.contents(of: runs[i]) as NSString).substring(to: left)
+        let suffix = tail.isEmpty ? "" : (Self.contents(of: tail[j]) as NSString).substring(from: right)
+        if first == last, pieces.count == 1 {
+            if runs.isEmpty { a.addChild(run(replacement, like: nil)); return }
+            Self.setContents(prefix + replacement + (i == j ? suffix : ""), in: runs[i])
+            if j > i {
+                for k in (i + 1)..<j { Self.setContents("", in: runs[k]) }
+                Self.setContents(suffix, in: runs[j])
+            }
+            return
+        }
+        guard let parent = a.parent as? XMLElement, b.parent === parent,
+              lines[first...last].allSatisfy({ line in
+                  line.paragraph.parent === parent && line.paragraph.child("pPr")?.child("sectPr") == nil &&
+                  line.paragraph.elements.allSatisfy { ["pPr", "r", "proofErr"].contains($0.tag) }
+              }), parent.elements.filter({ $0.index >= a.index && $0.index <= b.index }).count == last - first + 1
+        else { throw unsupported }
+        let sample = runs.isEmpty ? nil : runs[i]
+        let suffixRun = suffix.isEmpty ? nil : run(suffix, like: tail[j])
+        let following = Array(tail.dropFirst(j + 1))
+        for item in runs.dropFirst(i) { item.detach() }
+        for line in lines[first...last].dropFirst() { line.paragraph.detach() }
+        a.addChild(run(prefix + pieces[0], like: sample))
+        var previous = a
+        for piece in pieces.dropFirst() {
+            let next = a.newChild("p")
+            if let props = a.child("pPr") { next.addChild(props.copy() as! XMLElement) }
+            next.addChild(run(piece, like: sample))
+            parent.insertChild(next, at: previous.index + 1)
+            previous = next
+        }
+        if let suffixRun { previous.addChild(suffixRun) }
+        for item in following { if item.parent != nil { item.detach() }; previous.addChild(item) }
     }
 }

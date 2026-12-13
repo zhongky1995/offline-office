@@ -12,18 +12,296 @@ func fails(_ work: () throws -> Void) -> Bool {
 
 func tryCount(_ work: () throws -> Int) -> Int { (try? work()) ?? -1 }
 
+func checkOfflineCalculation(_ folder: URL, resources: URL) throws {
+    let sample = folder.appendingPathComponent("样例.xlsx")
+    let package = try OfficePackage(sample)
+    let summaryPath = "xl/worksheets/sheet2.xml"
+    let sourcePath = "xl/worksheets/sheet1.xml"
+    let summary = try package.xml(summaryPath)
+    let source = try package.xml(sourcePath)
+    let row = summary.rootElement()!.child("sheetData")!.child("row")!
+    for (address, expression) in [("B1", "SUM(费用!B1:B3)"), ("C1", "_xlfn.XLOOKUP(\"华东\",费用!A2:A3,费用!B2:B3)"),
+                                  ("D1", "IF(费用!B2>130,\"更新\",\"未更新\")")] {
+        let cell = row.newChild("c")
+        cell.setAttr("r", address)
+        let formula = cell.newChild("f")
+        formula.setText(expression)
+        cell.addChild(formula)
+        let result = cell.newChild("v")
+        result.setText("0")
+        cell.addChild(result)
+        row.addChild(cell)
+    }
+    let filter = source.rootElement()!.newChild("autoFilter")
+    filter.setAttr("ref", "A1:D4")
+    source.rootElement()!.insert(filter, before: source.rootElement()!.child("mergeCells"))
+    try package.save([summaryPath: summary, sourcePath: source])
+    let version = try FileVersion(sample)
+    let styles = try package.data("xl/styles.xml")
+    let workbook = try Workbook(sample)
+    let calculator = SpreadsheetCalculator(resources: resources)
+    try workbook.edit(CellAddress("B2")!, sheet: 0, text: "140", kind: .number)
+    let operation = calculator.start(workbook.package.snapshot(updating: workbook.previewParts)) { _ in }
+    operation.waitUntilFinished()
+    guard let result = operation.result else { throw OfficeError("缺少离线计算结果。") }
+    try workbook.applyCalculation(result.get())
+    let draft = try workbook.worksheet(1)
+    try check(draft.value(CellAddress("B1")!).text == "232", "SUM across sheets before saving")
+    try check(draft.value(CellAddress("C1")!).text == "140", "XLOOKUP")
+    try check(draft.value(CellAddress("D1")!).text == "更新", "cached UTF-8 string")
+    let resultPDF = try sheetPDF(workbook, 1)
+    try check(resultPDF.string?.contains("232") == true && resultPDF.string?.contains("140") == true,
+              "sheet preview must show recomputed cross-sheet caches before save")
+    try check(try FileVersion(sample) == version, "calculation and preview must leave the original unchanged")
+    try workbook.save()
+    let reopened = try Workbook(sample)
+    let reopenedSummary = try reopened.worksheet(1)
+    try check(reopenedSummary.value(CellAddress("B1")!).text == "232", "cache persisted on reopen")
+    try check(reopenedSummary.value(CellAddress("B1")!).formula == "SUM(费用!B1:B3)", "formula retained")
+    try check(try reopened.package.data("xl/styles.xml") == styles, "style part changed")
+    let savedFilter = try reopened.package.xml(sourcePath).rootElement()?.child("autoFilter")?.attr("ref")
+    try check(savedFilter == "A1:D4", "filter range persisted")
+    print("XLSX: offline cross-sheet calculation, result caches, formulas, styles and filter persisted")
+}
+
+func sheetPDF(_ workbook: Workbook, _ index: Int) throws -> PDFDocument {
+    let snapshot = workbook.package.snapshot(updating: workbook.previewParts)
+    let bytes = try SheetPreview.render(snapshot, path: workbook.sheets[index].path)
+    guard let doc = PDFDocument(data: bytes), doc.pageCount > 0 else { throw OfficeError("Invalid worksheet PDF") }
+    return doc
+}
+
+func checkLayout(_ url: URL) throws {
+    let version = try FileVersion(url)
+    let workbook = try Workbook(url)
+    let initial = try sheetPDF(workbook, 0)
+    let text = initial.string ?? ""
+    try check(text.contains("12.50%") && text.contains("2025-12-11") && text.contains("$120.00"),
+              "percentage, date and currency in preview")
+    try check(text.contains("合并区") && !text.contains("200"), "merged cells and hidden rows")
+    let sheet = try workbook.worksheet(0)
+    let options = try sheet.options(for: CellAddress("A1")!)
+    try workbook.filter(options, values: ["华东"], sheet: 0)
+    try workbook.edit(CellAddress("B2")!, sheet: 0, text: "185", kind: .number)
+    let filtered = try sheetPDF(workbook, 0)
+    try check(filtered.string?.contains("$185.00") == true && filtered.string?.contains("2025-12-11") == false,
+              "unsaved filter and edited value")
+    try check(try FileVersion(url) == version, "preview must not save the working copy")
+
+    // Put a hidden sheet before the target, define a bounded print area and an explicit page break.
+    let package = try OfficePackage(url)
+    let main = try package.xml("xl/workbook.xml")
+    let root = main.rootElement()!
+    root.child("sheets")!.namedChildren("sheet")[0].setAttr("state", "hidden")
+    let names = root.newChild("definedNames")
+    let area = names.newChild("definedName")
+    area.setAttr("name", "_xlnm.Print_Area")
+    area.setAttr("localSheetId", "1")
+    area.stringValue = "'另一页'!$A$1:$D$10"
+    names.addChild(area)
+    root.addChild(names)
+    let target = try package.xml("xl/worksheets/sheet2.xml")
+    let node = target.rootElement()!
+    let page = node.newChild("pageSetup")
+    page.setAttr("orientation", "landscape")
+    page.setAttr("paperSize", "9")
+    node.addChild(page)
+    let breaks = node.newChild("rowBreaks")
+    let brk = breaks.newChild("brk")
+    brk.setAttr("id", "5")
+    breaks.addChild(brk)
+    node.addChild(breaks)
+    let originalMain = try package.xml("xl/workbook.xml")
+    let originalSheet = try package.xml("xl/worksheets/sheet2.xml")
+    try package.save(["xl/workbook.xml": main, "xl/worksheets/sheet2.xml": target])
+    let hidden = try Workbook(url)
+    try hidden.edit(CellAddress("A7")!, sheet: 0, text: "Page2", kind: .text)
+    try hidden.edit(CellAddress("A12")!, sheet: 0, text: "Outside", kind: .text)
+    let printPDF = try sheetPDF(hidden, 0)
+    try check(printPDF.pageCount == 2 && printPDF.page(at: 0)?.string?.contains("保留内容") == true &&
+              printPDF.page(at: 1)?.string?.contains("Page2") == true && printPDF.string?.contains("Outside") == false,
+              "visible sheet, print area and manual page break")
+    try check(printPDF.page(at: 0)?.bounds(for: .mediaBox).width == 842, "A4 landscape width")
+    try package.save(["xl/workbook.xml": originalMain, "xl/worksheets/sheet2.xml": originalSheet])
+    print("XLSX: native layout, formats, unsaved data, filtered rows, hidden sheet, print area and pagination")
+}
+
+func render(_ file: URL, snapshot: OfficePackage.Snapshot? = nil) throws -> Data {
+    let input = try OfficeLayout.Input(file, snapshot: snapshot, resources: URL(fileURLWithPath: CommandLine.arguments[2]))
+    let renderer = OfficeLayout()
+    var result: Result<Data, Error>?
+    renderer.render(input) { result = $0 }
+    while result == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    return try result!.get()
+}
+
+func checkPanesAndMerges(_ url: URL) throws {
+    let workbook = try Workbook(url)
+    let sheet = try workbook.worksheet(0)
+    func cell(_ text: String) -> CellAddress { CellAddress(text)! }
+    func range(_ a: String, _ b: String) -> GridSelection { GridSelection(cell(a), cell(b)) }
+    let original = sheet.document.xmlData
+    try check(fails { try workbook.merge(range("A1", "B1"), sheet: 0) }, "merge must not discard data")
+    try check(fails { try workbook.merge(range("C3", "C5"), sheet: 0) }, "merge across hidden rows")
+    try check(fails { try workbook.merge(range("A5", "C5"), sheet: 0) }, "overlapping merge")
+    try check(original == sheet.document.xmlData, "failed merge modified worksheet")
+    try workbook.edit(cell("D8"), sheet: 0, text: "=B2*2", kind: .formula)
+    try check(fails { try workbook.merge(range("C8", "D8"), sheet: 0) }, "protect secondary formula")
+    try workbook.merge(range("D9", "D8"), sheet: 0)
+    try check(sheet.mergedRange(at: cell("D9"))?.first == cell("D8"), "reverse range anchor")
+    try workbook.merge(range("B6", "A6"), sheet: 0)
+    try check(sheet.document.rootElement()?.child("mergeCells")?.attr("count") == "3", "merge count")
+    try check(try workbook.unmerge(range("A5", "B6"), sheet: 0) == 2 && sheet.merges.count == 1, "remove selected merges only")
+    try check(sheet.display(cell("A5")) == "合并区" && sheet.value(cell("D8")).formula == "B2*2", "retain original contents")
+    try workbook.unmerge(GridSelection(cell("D9")), sheet: 0)
+    try check(sheet.document.rootElement()?.child("mergeCells") == nil, "remove empty merge list")
+    for (option, ref) in [(SheetFreeze.row, "A2"), (.column, "B1"), (.both, "B2"),
+                          (SheetFreeze(rows: 3, columns: 2), "C4"), (SheetFreeze(rows: 3), "A4"),
+                          (SheetFreeze(columns: 2), "C1"), (SheetFreeze(rows: 10, columns: 28), "AC11")] {
+        try workbook.freeze(option, sheet: 0)
+        let snapshot = try Workbook(package: OfficePackage(base: workbook.package, parts: workbook.previewParts))
+        let restored = try snapshot.worksheet(0)
+        let pane = restored.document.rootElement()?.child("sheetViews")?.child("sheetView")?.child("pane")
+        try check(restored.frozen == option && pane?.attr("topLeftCell") == ref && pane?.attr("state") == "frozen", "freeze round trip")
+        try check(SheetFreeze(before: cell(ref)) == option, "selection excludes boundary")
+        try check(pane?.attr("xSplit") == (option.columns > 0 ? String(option.columns) : nil) &&
+                  pane?.attr("ySplit") == (option.rows > 0 ? String(option.rows) : nil), "exact pane offsets")
+        let selections = restored.document.rootElement()?.child("sheetViews")?.child("sheetView")?.namedChildren("selection") ?? []
+        try check(selections.last?.attr("activeCell") == ref && selections.last?.attr("pane") == pane?.attr("activePane"),
+                  "active pane and selection")
+        if ref == "C4" {
+            try check(selections.compactMap { $0.attr("sqref") } == ["C1", "A4", "C4"], "selection in each pane")
+        }
+        try check(try snapshot.worksheet(1).frozen.isEmpty, "other sheet not affected")
+    }
+    try check(fails { try workbook.freeze(SheetFreeze(rows: CellAddress.maxRow), sheet: 0) }, "reject invalid split")
+    try workbook.freeze(.none, sheet: 0)
+    try check(sheet.document.rootElement()?.child("sheetViews")?.child("sheetView")?.child("pane") == nil, "remove frozen pane")
+    try workbook.freeze(.both, sheet: 1)
+    try workbook.merge(range("A1", "D1"), sheet: 1)
+    let other = try workbook.worksheet(1)
+    try check(other.frozen == .both && other.merges.count == 1, "create missing views and merges")
+    print("XLSX: row, column and combined freeze, merge safeguards and selective unmerge OK")
+}
+
+func checkSeries(_ url: URL) throws {
+    let book = try Workbook(url)
+    let sheet = try book.worksheet(0)
+    func cell(_ label: String) -> CellAddress { CellAddress(label)! }
+    func range(_ start: String, _ end: String) -> GridSelection { GridSelection(cell(start), cell(end)) }
+    func fill(_ start: String, _ end: String, _ finish: String, repeatOnly: Bool = false) throws {
+        let fill = GridFill(range(start, end), to: cell(finish), preferRows: true)!
+        _ = try book.updateCells(fill.destination, pasting: fill.block(in: sheet, repeatOnly: repeatOnly), sheet: 0)
+    }
+    func display(_ label: String) -> String {
+        let address = cell(label)
+        return sheet.gridDisplay(address, style: sheet.cellStyle(address)).text
+    }
+
+    _ = try book.paste("1\t1.1\t-2\t001\n2\t1.3\t-4\t002", at: cell("A10"), sheet: 0)
+    try fill("D11", "A10", "A14")
+    try check(display("A12") == "3" && display("A14") == "5", "increment to five")
+    try check(display("B14") == "1.9" && display("C14") == "-10" && display("D14") == "001", "decimal, decreasing, leading zeros")
+    try fill("A10", "B11", "A8")
+    try check(display("A8") == "-1" && display("B8") == "0.7", "reverse progression")
+    try fill("A10", "A11", "A14", repeatOnly: true)
+    try check(display("A14") == "1", "explicit copy")
+    try fill("A10", "A10", "A14")
+    try check(display("A14") == "1", "single number copied")
+    _ = try book.paste("10\t13\n1\t2", at: cell("J10"), sheet: 0)
+    try fill("J10", "K11", "H11")
+    try check(sheet.display(cell("H10")) == "4" && display("H10") == "4.00" && display("I11") == "0", "left with independent row steps")
+    _ = try book.paste("1\t3\t8", at: cell("J12"), sheet: 0)
+    try fill("J12", "L12", "O12")
+    try check(display("M12") == "1" && display("O12") == "8", "irregular series repeats")
+
+    _ = try book.paste("45322\t45321\t45350\n45351\t45351\t45351", at: cell("A20"), sheet: 0)
+    _ = try book.format(range("A20", "C21"), sheet: 0, change: .number(.date))
+    _ = try book.format(range("A22", "C23"), sheet: 0, change: .border(.all))
+    try fill("A20", "C21", "C24")
+    try check(display("A22") == "2024-03-31" && display("A23") == "2024-04-30" && display("A24") == "2024-05-31", "calendar month ends")
+    try check(display("B22") == "2024-03-30" && display("C22") == "2024-03-01", "short month and leap day")
+    try check(sheet.cellStyle(cell("C22")).edges.count == 4 && sheet.value(cell("C22")).kind == .number, "date output keeps border and number type")
+    try fill("A20", "B20", "A19", repeatOnly: true)
+    try check(display("A19") == "2024-01-31", "repeat date retains date display")
+    try fill("A20", "A21", "A18")
+    try check(display("A18") == "2023-11-30", "reverse month end")
+    try fill("C20", "C20", "C18")
+    try check(display("C18") == "2024-02-26", "single date steps daily")
+    _ = try book.paste("2024-02-28\t2024-03-06\n2024/1/31\t2024/2/29\n2024年2月28日\t2024年2月29日", at: cell("J20"), sheet: 0)
+    try fill("J20", "K22", "N20")
+    try check(display("L20") == "2024-03-13", "weekly date " + display("L20"))
+    try check(display("L21") == "2024/3/31", "monthly date " + display("L21"))
+    try check(display("L22") == "2024年3月1日", "Chinese date " + display("L22"))
+    try book.edit(cell("A28"), sheet: 0, text: "=B1", kind: .formula)
+    try check(fails { try fill("A20", "A21", "A28") }, "formula overwrite blocked")
+    try check(display("A25").isEmpty && sheet.cellStyle(cell("A25")).number == 0, "failed fill is atomic")
+    try book.edit(cell("B30"), sheet: 0, text: "=A30*2", kind: .formula)
+    try book.edit(cell("B31"), sheet: 0, text: "=A31*2", kind: .formula)
+    _ = try book.paste("1\n2", at: cell("A30"), sheet: 0)
+    try fill("A30", "B31", "B33")
+    try check(display("A33") == "4" && sheet.value(cell("B33")).formula == "A33*2", "formula and sequence in same block")
+    let old = try book.package.xml(book.mainPath)
+    let props = old.rootElement()!.newChild("workbookPr")
+    props.setAttr("date1904", "1")
+    old.rootElement()!.insert(props, before: old.rootElement()!.child("sheets"))
+    let legacy = try Workbook(package: OfficePackage(base: book.package, parts: [book.mainPath: old.xmlData]))
+    _ = try legacy.paste("43860\n43889", at: cell("A20"), sheet: 0)
+    _ = try legacy.format(range("A20", "A21"), sheet: 0, change: .number(.date))
+    let legacyGrid = try legacy.worksheet(0)
+    let f = GridFill(range("A20", "A21"), to: cell("A22"), preferRows: true)!
+    _ = try legacy.updateCells(f.destination, pasting: f.block(in: legacyGrid), sheet: 0)
+    try check(legacyGrid.display(cell("A22")) == "43920", "1904 date system")
+    print("XLSX: number and date series, reverse drag, repeat, mixed formulas, 1904 system and rollback")
+}
+
 func run() throws {
+    NSApplication.shared.setActivationPolicy(.prohibited)
     let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     let spreadsheet = folder.appendingPathComponent("样例.xlsx")
     let slides = folder.appendingPathComponent("样例.pptx")
     let pdf = folder.appendingPathComponent("批注样例.pdf")
     let extra = folder.appendingPathComponent("附页.pdf")
+    try checkPanesAndMerges(spreadsheet)
+    try checkSeries(spreadsheet)
+    try checkLayout(spreadsheet)
     let workbook = try Workbook(spreadsheet)
     let first = try workbook.worksheet(0)
     let a1 = CellAddress("A1")!
     let b1 = CellAddress("B1")!
     let c1 = CellAddress("C1")!
     let d1 = CellAddress("D1")!
+    let minimal = folder.appendingPathComponent("无样式.xlsx")
+    let bare = try Workbook(minimal)
+    let range = GridSelection(a1, d1)
+    try check(try bare.format(range, sheet: 0, change: .number(.date)) == 4, "create styles")
+    try check(try bare.format(range, sheet: 0, change: .number(.date)) == 0, "identical format reused")
+    _ = try bare.format(range, sheet: 0, change: .fill("00BB77"))
+    _ = try bare.format(range, sheet: 0, change: .fill(nil))
+    _ = try bare.format(range, sheet: 0, change: .border(.all))
+    _ = try bare.format(range, sheet: 0, change: .border(.none))
+    try bare.save()
+    let bareSheet = try Workbook(minimal).worksheet(0)
+    try check(bareSheet.gridDisplay(a1, style: bareSheet.cellStyle(a1)).text == "2025-12-11" &&
+              bareSheet.cellStyle(d1).fill == nil && bareSheet.cellStyle(d1).edges.isEmpty, "minimal XLSX styles persisted")
+    let test = try Workbook(spreadsheet)
+    let tab = try test.worksheet(0)
+    let view = GridSelection(CellAddress("C3")!, CellAddress("F5")!)
+    _ = try test.format(view, sheet: 0, change: .bold(true))
+    try check(tab.cellStyle(CellAddress("F5")!).number == 2 && tab.cellStyle(CellAddress("F5")!).typeface.bold, "inherited column format")
+    try check(!tab.cellStyle(CellAddress("E3")!).typeface.bold && !tab.cellStyle(CellAddress("C4")!).typeface.bold, "skip hidden rows and columns")
+    let source = GridSelection(c1)
+    let hidden = GridFill(source, to: CellAddress("C5")!, preferRows: true)!
+    try check(fails { _ = try hidden.block(in: tab) }, "fill across hidden rows blocked")
+    let start = CellAddress("I10")!
+    try test.edit(start, sheet: 0, text: "=$A10+H$2+$C$3", kind: .formula)
+    for (end, expected) in [("I8", "$A8+H$2+$C$3"), ("G10", "$A10+F$2+$C$3")] {
+        let finish = CellAddress(end)!
+        let fill = GridFill(GridSelection(start), to: finish, preferRows: true)!
+        _ = try test.updateCells(fill.destination, pasting: fill.block(in: tab), sheet: 0)
+        try check(tab.value(finish).formula == expected, "fill upward and leftward, mixed references")
+    }
+    print("XLSX: stylesheet creation, style reuse, visibility and reverse formula fill")
     let jump = CellAddress("AA100")!
     let otherSheet = try localCommand("/usr/bin/unzip", ["-p", spreadsheet.path, "xl/worksheets/sheet2.xml"])
     let stylesBefore = try workbook.package.data("xl/styles.xml")
@@ -83,6 +361,18 @@ func run() throws {
               "quoted multiline paste and numeric values")
     try check(filterSheet.display(CellAddress("G7")!) == "=2+2" && filterSheet.value(CellAddress("G7")!).formula == nil,
               "pasted formula-like strings must stay literal")
+    let copied = try GridBlock(sheet: filterSheet, selection: GridSelection(CellAddress("G7")!, CellAddress("F6")!))
+    let plain = try ClipboardGrid.rows(from: copied.plainText(in: filterSheet))
+    try check(plain == [["001", "2.50"], ["line 1\nline 2", "=2+2"]], "copy multiline cells")
+    let merged = GridSelection(CellAddress("A3")!, CellAddress("B5")!)
+    try check(fails { _ = try sheetEdit.updateCells(merged, pasting: nil, sheet: 0) }, "merged clear blocked")
+    try check(filterSheet.display(CellAddress("A3")!) == "华南", "clear is atomic")
+    try check(fails { _ = try sheetEdit.paste("1\t2", at: d1, sheet: 0) }, "hidden column protected")
+    try check(filterSheet.display(d1) == "原始文字", "paste is atomic")
+    let formula = try SheetChange.copiedFormula(#"=IF(A1="A1",SUM($A1:B$2),'费用'!$C$2)"#,
+                                                from: c1, to: CellAddress("D3")!)
+    try check(formula == #"=IF(B3="A1",SUM($A3:C$2),'费用'!$C$2)"#, "mixed references and strings")
+    try check(fails { _ = try SheetChange.copiedFormula("=A1", from: c1, to: a1) }, "invalid copy offset")
     let options = try filterSheet.options(for: a1)
     try sheetEdit.filter(options, values: ["华东"], sheet: 0)
     try check(!filterSheet.isHidden(2) && filterSheet.isHidden(3) && filterSheet.isHidden(4), "filtered and manual rows")
@@ -140,23 +430,22 @@ func run() throws {
     try check(rerun[0].text == "已更新 & 校对" && rerun[1].text == " · 保留格式", "presentation text round-trip")
     let untouchedAfter = try localCommand("/usr/bin/unzip", ["-p", slides.path, "ppt/slides/slide2.xml"])
     try check(untouched == untouchedAfter, "untouched slide differs")
-    if let application = LibreOffice.application {
-        let layoutData = try LibreOffice.render(spreadsheet, as: .sheets, using: application)
-        let sheetLayout = PDFDocument(data: layoutData)
-        try check(sheetLayout?.pageCount == 2, "one rendered page per spreadsheet sheet")
-        let gridText = sheetLayout?.page(at: 0)?.string ?? ""
-        try check(gridText.contains("12.50%") && gridText.contains("2025-12-11") && gridText.contains("$120.00"),
-                  "LibreOffice layout displays saved number formatting")
-        let output = try LibreOffice.render(slides, as: .slides, using: application)
+    do {
+        let output = try render(slides)
         let preview = PDFDocument(data: output)
-        try check(preview?.pageCount == 2, "LibreOffice preview count")
-        try check(preview?.page(at: 0)?.string?.contains("已更新") ?? false, "LibreOffice opened changed presentation")
+        try check(preview?.pageCount == 2, "offline preview count")
+        try check(preview?.page(at: 0)?.string?.contains("已更新") ?? false, "preview contains changed presentation text")
         let imagePresentation = try Presentation(slides)
         let shared = try imagePresentation.imageData(slide: 0, picture: 0)
         try check(shared != nil && shared == (try? imagePresentation.imageData(slide: 1, picture: 0)), "PPT shared image fixture")
         let image = try SlideImage(folder.appendingPathComponent("替换图.jpg"))
         try imagePresentation.replaceImage(slide: 0, picture: 0, with: image)
         try imagePresentation.move(from: 0, to: 1)
+        let beforeSlideSave = try FileVersion(slides)
+        let draftSlides = try render(slides, snapshot: imagePresentation.previewSnapshot)
+        try check(try FileVersion(slides) == beforeSlideSave, "PPT preview rewrote the original")
+        try check(WordPreviewText.normalize(PDFDocument(data: draftSlides)?.page(at: 0)?.string ?? "").contains("保留的页面"),
+                  "PPT reordered draft preview")
         try imagePresentation.save()
         let reordered = try Presentation(slides)
         let imageA = try reordered.imageData(slide: 0, picture: 0)
@@ -165,21 +454,24 @@ func run() throws {
         let graphicTypes = try reordered.package.xml("[Content_Types].xml")
         try check(graphicTypes.rootElement()?.namedChildren("Override").contains { $0.attr("ContentType") == "image/jpeg" } == true,
                   "PPT replacement declared JPEG content type")
-        let reorderedData = try LibreOffice.render(slides, as: .slides, using: application)
+        let reorderedData = try render(slides)
         let reorderedPdf = PDFDocument(data: reorderedData)
-        try check(reorderedPdf?.page(at: 0)?.string?.contains("保留的页面") == true
+        try check(WordPreviewText.normalize(reorderedPdf?.page(at: 0)?.string ?? "").contains("保留的页面")
                     && reorderedPdf?.page(at: 1)?.string?.contains("已更新") == true, "reordered PDF pages")
         for name in ["阅读样例.docx", "阅读样例.doc"] {
             let word = folder.appendingPathComponent(name)
             let before = try FileVersion(word)
-            let renderedWord = try LibreOffice.render(word, as: .word, using: application)
+            let renderedWord = try render(word)
             let wordPreview = PDFDocument(data: renderedWord)
             try check(wordPreview?.pageCount == 2, "\(name): page count")
             try check(wordPreview?.page(at: 0)?.string?.contains("Local Word preview") ?? false, "\(name): text extraction")
             try check(wordPreview?.page(at: 1)?.string?.contains("Second page text") ?? false, "\(name): second page")
-            try check(wordPreview?.page(at: 0)?.string?.contains("Layout sample header") ?? false, "\(name): page header")
             try check(wordPreview?.page(at: 0)?.string?.contains("Table cell") ?? false, "\(name): table text")
             if name.hasSuffix("docx") {
+                try check(wordPreview?.page(at: 0)?.string?.contains("Layout sample header") ?? false, "DOCX: page header")
+                let matches = WordPreviewText.find("第一页正文", in: wordPreview!)
+                try check(matches.count == 1 && WordPreviewText.normalize(matches[0].string ?? "") == "第一页正文", "Chinese preview selection")
+                try check(wordPreview?.page(at: 1)?.string?.hasSuffix("2") == true, "DOCX: page number")
                 try check((wordPreview?.outlineRoot?.numberOfChildren ?? 0) >= 2, "DOCX: heading bookmarks")
                 let drawing = wordPreview?.page(at: 0)?.pageRef
                 let resources = drawing?.dictionary.flatMap { page -> CGPDFDictionaryRef? in
@@ -212,7 +504,7 @@ func run() throws {
         }
         try editor.apply(.size(18), to: sizeSelection)
         let originalWordVersion = try FileVersion(docx)
-        let draftWord = try LibreOffice.render(docx, as: .word, using: application, draft: editor.previewParts)
+        let draftWord = try render(docx, snapshot: editor.previewSnapshot)
         let draftPage = PDFDocument(data: draftWord)?.page(at: 0)?.string ?? ""
         let beforeWordSave = try FileVersion(docx)
         try check(draftPage.contains("Project Direct & Review") && originalWordVersion == beforeWordSave,
@@ -223,12 +515,16 @@ func run() throws {
             .first { $0.child("t")?.stringValue == "Direct" }
         try check(formattedRun?.child("rPr")?.child("b") != nil && formattedRun?.child("rPr")?.child("i") != nil
                     && formattedRun?.child("rPr")?.child("sz")?.attr("w:val") == "36", "selected formatting in original")
-        let edited = try LibreOffice.render(docx, as: .word, using: application)
+        let edited = try render(docx)
         let editedPage = PDFDocument(data: edited)?.page(at: 0)?.string ?? ""
         try check(editedPage.contains("Project Direct & Review") && editedPage.contains("Mixed Color"), "edited Word preview")
-        print("Word: DOC and DOCX rendered headings, table, header and image; direct text and selected formatting persisted")
-    } else {
-        throw OfficeError("LibreOffice missing for end-to-end preview")
+        let longFile = folder.appendingPathComponent("长文.docx")
+        let longPDF = PDFDocument(data: try render(longFile))!
+        try check(longPDF.pageCount > 1 && longPDF.pageCount < 8, "automatic page count")
+        for i in 1...80 {
+            try check(WordPreviewText.find("Paragraph [\(i)]", in: longPDF).count == 1, "automatic pagination lost or duplicated paragraph \(i)")
+        }
+        print("Word: DOC read-only, DOCX headings, pagination, table, header, page fields, image and selection; edits persisted")
     }
     print("PPTX: slide order and independent replacement of previously shared image persisted")
     print("Search: matching sheet, cell, formula, formatted value, slide, and split text runs")
@@ -253,12 +549,18 @@ func run() throws {
     try check(reopened.page(at: 0)?.annotations.contains { $0.type == "Highlight" } ?? false, "PDF highlight persisted")
     try check(reopened.page(at: 1)?.string?.contains("Merged page") ?? false, "merged page contents")
     let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-    try check(Set(names) == Set(["样例.xlsx", "样例.pptx", "批注样例.pdf", "附页.pdf", "阅读样例.docx", "阅读样例.doc", "替换图.png", "替换图.jpg"]), "unexpected file copies")
+    try check(Set(names) == Set(["样例.xlsx", "无样式.xlsx", "样例.pptx", "批注样例.pdf", "附页.pdf", "阅读样例.docx", "阅读样例.doc", "长文.docx", "替换图.png", "替换图.jpg"]), "unexpected file copies")
     print("PDF: native highlight, note and merge persisted; no extra local file copies")
 }
 
 do {
-    try run()
+    if CommandLine.arguments.count == 4, CommandLine.arguments[2] == "--calculation-only" {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        try checkOfflineCalculation(URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true),
+                                    resources: URL(fileURLWithPath: CommandLine.arguments[3], isDirectory: true))
+    } else {
+        try run()
+    }
 } catch {
     FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
     exit(1)

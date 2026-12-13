@@ -9,25 +9,32 @@ final class Workspace: ObservableObject {
         case presentation(Presentation)
         case pdf(LocalPDF)
         case word
+        case quickLook(URL)
     }
 
     @Published private(set) var url: URL?
     @Published private(set) var editor: Editor?
     @Published private(set) var index = 0
-    @Published private(set) var sheet: Worksheet?
+    @Published private(set) var sheet: Worksheet? {
+        didSet { updateGridFreeze() }
+    }
     @Published private(set) var address = CellAddress(row: 1, column: 1)
+    @Published private(set) var selectionEnd: CellAddress?
+    var selection: GridSelection { GridSelection(address, selectionEnd) }
+    private var copiedGrid: (name: NSPasteboard.Name, change: Int, text: String, block: GridBlock)?
     @Published private(set) var sheetScrollRequest = 0
     @Published private(set) var columnStart = 1
     @Published private(set) var slide: Slide?
     @Published private(set) var selectedRun: Int?
     @Published private(set) var slideImages: [Int: NSImage] = [:]
+    @Published var showSort = false
     @Published var showSheetFilter = false
     @Published private(set) var filterOptions: Worksheet.FilterOptions?
     @Published var filterSelection: Set<String> = []
     @Published var filterQuery = ""
     @Published private(set) var cellValue = CellValue()
     @Published var location = ""
-    @Published var draftText = "" { didSet { reflectState() } }
+    @Published var draftText = "" { didSet { if draftText != oldValue { discarded = nil }; reflectState() } }
     @Published var draftKind = CellKind.text { didSet { reflectState() } }
     @Published private(set) var revision = 0
     @Published private(set) var preview: PDFDocument?
@@ -49,6 +56,7 @@ final class Workspace: ObservableObject {
     @Published var findText = "" {
         didSet {
             if findText != oldValue, lastQuery != nil {
+                wordCanvas?.find("", 1)
                 pdfView?.clearSelection()
                 resetFind()
             }
@@ -58,6 +66,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var findCount = 0
     @Published private(set) var hasPDFSelection = false
     @Published private(set) var message = ""
+    @Published private(set) var calculationMessage = ""
     @Published var showPDFNotes = false
     weak var pdfView: DocumentPDFView?
     private var word: WordDocument?
@@ -72,13 +81,241 @@ final class Workspace: ObservableObject {
     private var baselineText = ""
     private var baselineKind = CellKind.text
     private var previewID = UUID()
+    private var layout: OfficeLayout?
+    private var sheetPreviewTask: Task<Void, Never>?
     private var previewWork: DispatchWorkItem?
     private let previewQueue = DispatchQueue(label: "local.offline-office.preview", qos: .userInitiated)
+    private let spreadsheetCalculator = SpreadsheetCalculator()
+    private var spreadsheetCalculation: SpreadsheetCalculation?
+
+    private struct HistoryItem {
+        let id: UUID
+        var parts: [String: Data]
+        let index: Int
+        let address: CellAddress
+        let run: Int?
+        let caret: Int
+        let pending: Bool
+        var cost: Int { parts.values.reduce(0) { $0 + $1.count } }
+    }
+    private var past: [HistoryItem] = []
+    private var future: [HistoryItem] = []
+    private var stateID = UUID()
+    private var savedID = UUID()
+    private var discarded: (String, CellKind)?
+    private var lastTyping = Date.distantPast
+    private(set) var caret = 0
+    @Published private(set) var wordCanvas: WordCanvas?
+    @Published private(set) var wordPageCount = 0
+    private var exportWhenReady = false
+    @Published private(set) var draftID = UUID()
+
+    private var archive: OfficePackage? {
+        switch editor {
+        case .workbook(let book): return book.package
+        case .presentation(let deck): return deck.package
+        case .word: return word?.package
+        default: return nil
+        }
+    }
+
+    private func currentParts() -> [String: Data] {
+        switch editor {
+        case .workbook(let book): return book.previewParts
+        case .presentation(let deck): return deck.previewSnapshot.parts
+        case .word: return word?.previewSnapshot.parts ?? [:]
+        case .pdf(let pdf): return pdf.document.dataRepresentation().map { ["pdf": $0] } ?? [:]
+        default: return [:]
+        }
+    }
+
+    private func capture() -> HistoryItem {
+        HistoryItem(id: stateID, parts: currentParts(), index: index, address: address, run: selectedRun,
+                    caret: caret, pending: spreadsheetCalculation != nil)
+    }
+
+    private func trimHistory() {
+        var bytes = (past + future).reduce(0) { $0 + $1.cost }
+        while past.count + future.count > 50 || (bytes > 48 * 1024 * 1024 && past.count + future.count > 1) {
+            if past.count >= future.count { bytes -= past.removeFirst().cost }
+            else { bytes -= future.removeFirst().cost }
+        }
+    }
+
+    // When saving over a part for the first time, older snapshots which still
+    // relied on the disk copy must retain that copy for subsequent undo.
+    private func preserveHistory() throws {
+        guard let archive else { return }
+        for path in currentParts().keys where archive.entries.contains(path) {
+            guard past.contains(where: { $0.parts[path] == nil }) || future.contains(where: { $0.parts[path] == nil }) else { continue }
+            let old = try archive.diskData(path)
+            for i in past.indices where past[i].parts[path] == nil { past[i].parts[path] = old }
+            for i in future.indices where future[i].parts[path] == nil { future[i].parts[path] = old }
+        }
+        trimHistory()
+    }
+
+    var canUndo: Bool { hasDraft || !past.isEmpty }
+    var canRedo: Bool { !hasDraft && (discarded != nil || !future.isEmpty) }
+
+    func undo(_ redo: Bool = false) {
+        if hasDraft {
+            if !redo {
+                let previous = (draftText, draftKind)
+                loadDraft(baselineText, kind: baselineKind)
+                discarded = previous
+                draftID = UUID()
+            }
+            return
+        }
+        if redo, let discarded {
+            draftText = discarded.0
+            draftKind = discarded.1
+            self.discarded = nil
+            return
+        }
+        guard let item = redo ? future.last : past.last else { return }
+        let current = capture()
+        do {
+            switch editor {
+            case .workbook(let old):
+                let next = try Workbook(package: OfficePackage(base: old.package, parts: item.parts))
+                let grid = try next.worksheet(item.index)
+                spreadsheetCalculation?.cancel()
+                spreadsheetCalculation = nil
+                calculationMessage = ""
+                editor = .workbook(next)
+                sheet = grid
+                index = item.index
+                columnStart = 1
+                inspectCell(item.address)
+                sheetScrollRequest += 1
+                if item.pending { recalculate(next) }
+                if showSheetLayout { previewSheet(next) }
+            case .presentation(let old):
+                let next = try Presentation(package: OfficePackage(base: old.package, parts: item.parts))
+                slide = try next.slide(item.index)
+                editor = .presentation(next)
+                index = item.index
+                inspectRun(item.run)
+                updateSlideImages(next)
+                repaintSlide(next)
+            case .word:
+                guard let old = word else { return }
+                let next = try WordDocument(package: OfficePackage(base: old.package, parts: item.parts))
+                word = next
+                caret = item.caret
+                if let wordCanvas { invalidateWordPDF(); wordCanvas.redraw(next, caret: caret) }
+                else { startPreview(.word, snapshot: next.previewSnapshot) }
+            case .pdf(let pdf):
+                guard let data = item.parts["pdf"] else { throw OfficeError("缺少 PDF 历史记录。") }
+                try pdf.restore(data)
+                hasPDFSelection = false
+            default: return
+            }
+            if redo { future.removeLast(); past.append(current) }
+            else { past.removeLast(); future.append(current) }
+            lastTyping = .distantPast
+            discarded = nil
+            draftID = UUID()
+            stateID = item.id
+            fileChanged = stateID != savedID
+            trimHistory()
+            resetFind()
+            revision += 1
+            message = (redo ? "已重做" : "已撤销") + (isDirty ? "，按 ⌘S 保存" : "，与磁盘文件一致")
+        } catch { show(error, title: "无法恢复文档") }
+    }
+
+    func cursorWarning(_ error: Error) { message = error.localizedDescription; NSSound.beep() }
+
+    func wordVisiblePage(_ page: Int) { if pdfPage != page { pdfPage = page } }
+    func wordSelected(_ value: Bool) { if hasPDFSelection != value { hasPDFSelection = value } }
+    func wordPagesChanged(_ count: Int) {
+        wordPageCount = count
+        if showNavigation && preview == nil && !previewBusy { startPreview(.word, snapshot: word?.previewSnapshot) }
+    }
+    func wordFound(_ query: String, count: Int, position: Int) {
+        lastQuery = query
+        findCount = count
+        findPosition = position
+    }
+
+    func wordSurfaceFailed() {
+        guard let canvas = wordCanvas else { return }
+        canvas.stop()
+        wordCanvas = nil
+        wordPageCount = 0
+        message = "分页编辑暂不可用，已切换到本地预览。"
+        startPreview(.word, snapshot: word?.previewSnapshot)
+    }
+
+    func toggleWordNavigation() {
+        showNavigation.toggle()
+        if showNavigation && wordCanvas != nil && preview == nil && !previewBusy {
+            startPreview(.word, snapshot: word?.previewSnapshot)
+        }
+    }
+
+    private func invalidateWordPDF() {
+        guard wordCanvas != nil else { return }
+        if previewBusy {
+            previewID = UUID()
+            previewWork?.cancel()
+            layout?.cancel()
+            layout = nil
+            previewBusy = false
+        }
+        exportWhenReady = false
+        wordPreviewData = nil
+        if preview != nil { preview = nil }
+        if lastQuery != nil { resetFind() }
+    }
+
+    func typeWord(_ text: String, range: NSRange, page: WordDocument.CursorPage) throws {
+        guard let doc = word, wordCanvas != nil else { throw OfficeError("无法编辑此文档。") }
+        let now = Date()
+        let group = now.timeIntervalSince(lastTyping) < 1.2 && stateID != savedID &&
+            (range.location == caret || NSMaxRange(range) == caret) && range.length <= 1 &&
+            text.utf16.count <= 2 && !text.contains("\n")
+        caret = range.location
+        let before = group ? nil : capture()
+        try doc.type(text, range: range, in: page)
+        invalidateWordPDF()
+        caret = range.location + text.utf16.count
+        markChanged("已编辑正文，按 ⌘S 保存", before: before)
+        lastTyping = text.contains("\n") ? .distantPast : now
+    }
+
+    func changeSheet(_ change: SheetChange) {
+        do {
+            try commit()
+            guard case .workbook(let book) = editor else { return }
+            if let request = spreadsheetCalculation {
+                request.waitUntilFinished()
+                completeCalculation(request, workbook: book)
+            }
+            let before = capture()
+            let next = try book.applying(change, sheet: index)
+            let grid = try next.worksheet(index)
+            sheet = grid
+            editor = .workbook(next)
+            var target = address
+            if let (at, delta) = change.insertion, delta > 0 {
+                target = change.rowAxis ? CellAddress(row: at, column: address.column) : CellAddress(row: address.row, column: at)
+            }
+            inspectCell(target)
+            sheetScrollRequest += 1
+            markChanged("工作表已更新，按 ⌘S 保存", before: before)
+            recalculate(next)
+        } catch { show(error, title: "无法调整工作表") }
+    }
 
     var readablePDF: PDFDocument? {
         switch editor {
         case .pdf(let pdf): return pdf.document
-        case .word: return preview
+        case .workbook where showSheetLayout: return preview
+        case .word: return wordCanvas == nil ? preview : nil
         default: return nil
         }
     }
@@ -88,18 +325,11 @@ final class Workspace: ObservableObject {
     var canvasDocument: PDFDocument? {
         switch editor {
         case .presentation: return preview
-        case .workbook where showSheetLayout && sheetLayoutIndex != nil: return preview
         default: return readablePDF
         }
     }
 
-    var sheetLayoutIndex: Int? {
-        guard case .workbook(let workbook) = editor, let preview,
-              preview.pageCount == workbook.sheetCount, workbook.sheets.indices.contains(index) else { return nil }
-        return workbook.sheets[index].localIndex
-    }
-
-    var canZoom: Bool { showingGrid || canvasDocument != nil }
+    var canZoom: Bool { slideCanvas != nil || showingGrid || canvasDocument != nil || wordCanvas != nil }
     var displayedZoom: Int { showingGrid ? gridZoomPercent : zoomPercent }
     var zoomRange: ClosedRange<Double> { showingGrid ? 25...300 : 10...500 }
 
@@ -108,7 +338,7 @@ final class Workspace: ObservableObject {
         return previewPaths.firstIndex(of: presentation.paths[index]) ?? index
     }
 
-    var canModifyWordSelection: Bool { canReplaceWord && hasPDFSelection && !previewBusy }
+    var canModifyWordSelection: Bool { canReplaceWord && hasPDFSelection && (wordCanvas != nil || !previewBusy) }
 
     var canReplaceWord: Bool { url?.pathExtension.lowercased() == "docx" }
 
@@ -138,10 +368,7 @@ final class Workspace: ObservableObject {
         if target == url { return }
         do {
             switch target.pathExtension.lowercased() {
-            case "xlsx", "pptx", "pdf", "docx", "doc": break
-            case "xls", "xlsm", "ppt", "pptm", "ods", "odp":
-                sendToLibreOffice(target)
-                return
+            case "xlsx", "pptx", "pdf", "docx", "doc", "ppt", "pptm", "odp", "xls", "xlsm", "ods": break
             default:
                 throw OfficeError("请选择 Excel、PowerPoint、Word 或 PDF 文件。")
             }
@@ -154,6 +381,10 @@ final class Workspace: ObservableObject {
                 sheet = first
                 inspectCell(CellAddress(row: nextVisibleRow(from: 1, direction: 1),
                                         column: nextVisibleColumn(from: 1, direction: 1)))
+            case "ppt", "pptm", "odp", "xls", "xlsm", "ods":
+                reset(to: target, editor: .quickLook(target))
+                let format = ["xls", "xlsm", "ods"].contains(target.pathExtension.lowercased()) ? ".xlsx" : ".pptx"
+                message = "系统快速查看 · 仅供阅读，编辑请使用 \(format)"
             case "pptx":
                 let presentation = try Presentation(target)
                 let first = try presentation.slide(0)
@@ -161,10 +392,20 @@ final class Workspace: ObservableObject {
                 slide = first
                 inspectRun(first.runs.isEmpty ? nil : 0)
                 updateSlideImages(presentation)
-                startPreview(.slides)
+                if presentation.package.signed { startPreview(.slides) }
+                else {
+                    previewBusy = true
+                    slideCanvas = SlideCanvas(workspace: self)
+                }
             case "docx", "doc":
                 reset(to: target, editor: .word)
-                startPreview(.word)
+                if target.pathExtension.lowercased() == "docx", let document = try? WordDocument(target) {
+                    word = document
+                    wordCanvas = WordCanvas(document, workspace: self)
+                } else {
+                    message = target.pathExtension.lowercased() == "doc" ? "旧版 Word · 仅供阅读" : "此文档受保护或包含特殊结构，仅供阅读"
+                    startPreview(.word)
+                }
             default:
                 let pdf = try LocalPDF(target)
                 reset(to: target, editor: .pdf(pdf))
@@ -176,12 +417,32 @@ final class Workspace: ObservableObject {
     }
 
     private func reset(to target: URL?, editor: Editor?) {
+        sheetPreviewTask?.cancel()
+        sheetPreviewTask = nil
+        spreadsheetCalculation?.cancel()
+        spreadsheetCalculation = nil
+        calculationMessage = ""
         previewID = UUID()
         previewWork?.cancel()
+        layout?.cancel()
+        layout = nil
         preview = nil
         previewMessage = ""
         previewBusy = false
         previewPaths = []
+        past.removeAll()
+        future.removeAll()
+        stateID = UUID()
+        savedID = stateID
+        caret = 0
+        lastTyping = .distantPast
+        slideCanvas?.stop()
+        slideCanvas = nil
+        typingTarget = nil
+        wordCanvas?.stop()
+        wordCanvas = nil
+        wordPageCount = 0
+        exportWhenReady = false
         word = nil
         wordPreviewData = nil
         showFind = false
@@ -195,9 +456,11 @@ final class Workspace: ObservableObject {
         self.url = target
         self.editor = editor
         sheet = nil
+        selectionEnd = nil
         slide = nil
         selectedRun = nil
         slideImages = [:]
+        showSort = false
         showSheetFilter = false
         filterOptions = nil
         filterSelection = []
@@ -218,12 +481,14 @@ final class Workspace: ObservableObject {
     }
 
     func selectSheet(_ newIndex: Int) {
-        guard index != newIndex, case .workbook(let workbook) = editor else { return }
+        guard index != newIndex, case .workbook(let workbook) = editor, workbook.sheets.indices.contains(newIndex) else { return }
         do {
             try commit()
+            guard case .workbook(let workbook) = editor else { return }
             let next = try workbook.worksheet(newIndex)
             index = newIndex
             sheet = next
+            if showSheetLayout { previewSheet(workbook) }
             columnStart = 1
             inspectCell(CellAddress(row: nextVisibleRow(from: 1, direction: 1),
                                         column: nextVisibleColumn(from: 1, direction: 1)))
@@ -231,17 +496,58 @@ final class Workspace: ObservableObject {
         } catch { show(error, title: "无法切换工作表") }
     }
 
+    // Keep normal paging for oversized imported panes. Even at minimum zoom
+    // every visible row/column uses at least five points in the native grid.
+    static let pageWidth = 24
+    private(set) var gridFreeze: SheetFreeze = .none
+
+    private func updateGridFreeze() {
+        guard let sheet, !sheet.frozen.isEmpty else { gridFreeze = .none; return }
+        let freeze = sheet.frozen
+        let screens = NSScreen.screens
+        func fits(_ count: Int, _ span: CGFloat?, hidden: (Int) -> Bool) -> Bool {
+            guard let span else { return count <= Self.pageWidth }
+            let capacity = Int(span / 5)
+            if count <= capacity { return true }
+            var visible = 0
+            for i in 1...count where !hidden(i) {
+                visible += 1
+                if visible > capacity { return false }
+            }
+            return true
+        }
+        let rows = fits(freeze.rows, screens.map { $0.frame.height }.max(), hidden: sheet.isHidden)
+        let columns = fits(freeze.columns, screens.map { $0.frame.width }.max(), hidden: sheet.isColumnHidden)
+        gridFreeze = SheetFreeze(rows: rows ? freeze.rows : 0, columns: columns ? freeze.columns : 0)
+    }
+
+    private func updateColumnPage(for column: Int) {
+        let fixed = gridFreeze.columns
+        guard column > fixed else { return }
+        let start = (column - fixed - 1) / Self.pageWidth * Self.pageWidth + 1
+        if columnStart != start { columnStart = start }
+    }
+
+    private func crossesColumnGap(_ range: ClosedRange<Int>) -> Bool {
+        columnStart > 1 && range.lowerBound <= gridFreeze.columns && range.upperBound > gridFreeze.columns
+    }
+
     private func inspectCell(_ newAddress: CellAddress) {
         guard let sheet else { return }
-        if newAddress.column < columnStart || newAddress.column >= columnStart + 24 {
-            columnStart = ((newAddress.column - 1) / 24) * 24 + 1
-        }
+        let newAddress = sheet.mergedRange(at: newAddress)?.first ?? newAddress
+        updateColumnPage(for: newAddress.column)
+        selectionEnd = nil
+        draftID = UUID()
         address = newAddress
         cellValue = sheet.value(newAddress)
-        loadDraft(cellValue.text, kind: cellValue.kind)
+        if let formula = cellValue.formula {
+            loadDraft("=" + formula, kind: .formula)
+        } else { loadDraft(cellValue.text, kind: cellValue.kind) }
     }
 
     func selectCell(_ newAddress: CellAddress) {
+        let newAddress = sheet?.mergedRange(at: newAddress)?.first ?? newAddress
+        if selectionEnd != nil { selectionEnd = nil }
         guard address != newAddress, sheet?.isHidden(newAddress.row) != true,
               sheet?.isColumnHidden(newAddress.column) != true else { return }
         do {
@@ -249,6 +555,34 @@ final class Workspace: ObservableObject {
             guard sheet?.isHidden(newAddress.row) != true else { return }
             inspectCell(newAddress)
         } catch { show(error, title: "无法切换单元格") }
+    }
+
+    func extendSelection(to end: CellAddress) {
+        guard !hasDraft, showingGrid else { return }
+        if crossesColumnGap(GridSelection(address, end).columns) {
+            message = "冻结列与当前列之间有未显示的列，请在同一列区间内拖选。"
+            return
+        }
+        let next = end == address ? nil : end
+        if next != selectionEnd { selectionEnd = next }
+    }
+
+    func typeInCell(_ text: String) {
+        guard canEdit, showingGrid else { return }
+        draftKind = text == baselineText ? baselineKind :
+            (text.hasPrefix("=") || (text.isEmpty && cellValue.formula != nil) ? .formula : ClipboardGrid.kind(for: text))
+        draftText = text
+    }
+
+    func finishCellEdit() -> Bool {
+        do { try commit(); return true }
+        catch { cursorWarning(error); return false }
+    }
+
+    func cancelCellEdit() {
+        loadDraft(baselineText, kind: baselineKind)
+        draftID = UUID()
+        message = "已取消本次输入"
     }
 
     func jump(_ location: String) {
@@ -276,19 +610,21 @@ final class Workspace: ObservableObject {
     }
 
     func toggleSheetLayout() {
-        guard case .workbook(let workbook) = editor else { return }
+        guard case .workbook = editor else { return }
         if showSheetLayout {
             showSheetLayout = false
+            sheetPreviewTask?.cancel()
+            sheetPreviewTask = nil
             previewID = UUID()
-            previewWork?.cancel()
             preview = nil
             previewBusy = false
             return
         }
         do {
             try commit()
+            guard case .workbook(let workbook) = editor else { return }
             showSheetLayout = true
-            startPreview(.sheets, draft: workbook.previewParts)
+            previewSheet(workbook)
         } catch { show(error, title: "无法打开工作表版式") }
     }
 
@@ -296,8 +632,9 @@ final class Workspace: ObservableObject {
     func resizeSheetRow(_ row: Int, to height: CGFloat) -> Bool {
         guard case .workbook(let workbook) = editor else { return false }
         do {
+            let before = capture()
             guard try workbook.resizeRow(row, to: height, sheet: index) else { return false }
-            markChanged("已调整第 \(row) 行高度，按 ⌘S 保存")
+            markChanged("已调整第 \(row) 行高度，按 ⌘S 保存", before: before)
             return true
         } catch {
             show(error, title: "无法调整行高")
@@ -309,8 +646,9 @@ final class Workspace: ObservableObject {
     func resizeSheetColumn(_ column: Int, to width: CGFloat) -> Bool {
         guard case .workbook(let workbook) = editor else { return false }
         do {
+            let before = capture()
             guard try workbook.resizeColumn(column, to: width, sheet: index) else { return false }
-            markChanged("已调整 \(CellAddress.letters(column)) 列宽度，按 ⌘S 保存")
+            markChanged("已调整 \(CellAddress.letters(column)) 列宽度，按 ⌘S 保存", before: before)
             return true
         } catch {
             show(error, title: "无法调整列宽")
@@ -324,7 +662,7 @@ final class Workspace: ObservableObject {
     }
 
     var cellContentToCopy: String {
-        if let formula = cellValue.formula, !formula.isEmpty { return "=" + formula }
+        if !canEdit, let formula = cellValue.formula, !formula.isEmpty { return "=" + formula }
         return canEdit ? draftText : selectedGridText
     }
 
@@ -336,25 +674,134 @@ final class Workspace: ObservableObject {
         if clipboard.setString(value, forType: .string) { message = "已复制单元格内容" }
     }
 
-    func pasteCells() {
-        guard case .workbook(let workbook) = editor else { return }
-        guard let input = NSPasteboard.general.string(forType: .string), !input.isEmpty else {
+    func copyCells(to clipboard: NSPasteboard = .general) {
+        do {
+            try commit()
+            guard let sheet else { return }
+            let block = try GridBlock(sheet: sheet, selection: selection)
+            let text = block.plainText(in: sheet)
+            clipboard.clearContents()
+            guard clipboard.setString(text, forType: .string) else { throw OfficeError("无法写入剪贴板。") }
+            copiedGrid = (clipboard.name, clipboard.changeCount, text, block)
+            message = "已复制 \(selection.label) 的可见内容"
+        } catch { show(error, title: "无法复制选区") }
+    }
+
+    func pasteCells(from clipboard: NSPasteboard = .general) {
+        guard let input = clipboard.string(forType: .string), !input.isEmpty else {
             message = "请先复制要粘贴的表格或制表符分隔的文字。"
             return
         }
         do {
-            try commit()
-            let count = try workbook.paste(input, at: address, sheet: index)
-            guard count > 0 else { return }
-            inspectCell(address)
-            markChanged("已粘贴 \(count) 个单元格，按 ⌘S 保存")
+            if let copy = copiedGrid, copy.name == clipboard.name, copy.change == clipboard.changeCount, copy.text == input {
+                try updateSelection(pasting: copy.block)
+            } else {
+                try updateSelection(pasting: GridBlock(text: input))
+            }
         } catch { show(error, title: "无法批量粘贴") }
     }
 
-    func openSheetFilter() {
-        guard let sheet else { return }
+    func clearCells() {
+        do { try updateSelection(pasting: nil) }
+        catch { show(error, title: "无法清空选区") }
+    }
+
+    func freezeAtSelection() {
+        let target = SheetFreeze(before: address)
+        if !target.isEmpty { setFreeze(target) }
+    }
+
+    func setFreeze(_ options: SheetFreeze) {
+        guard showingGrid else { return }
         do {
             try commit()
+            guard case .workbook(let workbook) = editor else { return }
+            let before = capture()
+            guard try workbook.freeze(options, sheet: index) else { return }
+            updateGridFreeze()
+            updateColumnPage(for: address.column)
+            sheetScrollRequest += 1
+            let text = options.isEmpty ? "已取消冻结" : "已冻结" + options.summary
+            markChanged(text + "，按 ⌘S 保存", before: before)
+        } catch { cursorWarning(error) }
+    }
+
+    func mergeCells(unmerge: Bool = false) {
+        guard showingGrid else { return }
+        do {
+            try commit()
+            guard case .workbook(let workbook) = editor else { return }
+            let area = selection
+            let before = capture()
+            if unmerge {
+                let count = try workbook.unmerge(area, sheet: index)
+                guard count > 0 else { return }
+                inspectCell(area.first)
+                markChanged("已取消 \(count) 处合并，按 ⌘S 保存", before: before)
+            } else {
+                try workbook.merge(area, sheet: index)
+                inspectCell(area.first)
+                markChanged("已合并 \(area.label)，按 ⌘S 保存", before: before)
+            }
+        } catch { cursorWarning(error) }
+    }
+
+    func formatCells(_ change: SheetFormat) {
+        guard showingGrid else { return }
+        do {
+            try commit()
+            guard case .workbook(let workbook) = editor else { return }
+            let before = capture()
+            let count = try workbook.format(selection, sheet: index, change: change)
+            if count > 0 { markChanged("已调整 \(count) 个可见单元格的格式，按 ⌘S 保存", before: before) }
+        } catch { cursorWarning(error) }
+    }
+
+    func fillCells(_ fill: GridFill, repeatOnly: Bool = false) {
+        guard showingGrid, selection == fill.source else { return }
+        if crossesColumnGap(fill.combined.columns) {
+            message = "填充范围不能跨过未显示的列。"
+            return
+        }
+        do {
+            try commit()
+            guard let sheet else { return }
+            try updateSelection(pasting: fill.block(in: sheet, repeatOnly: repeatOnly), fill: fill)
+        } catch { cursorWarning(error) }
+    }
+
+    private func updateSelection(pasting block: GridBlock?, fill: GridFill? = nil) throws {
+        guard showingGrid else { return }
+        try commit()
+        guard case .workbook(let workbook) = editor else { return }
+        let before = capture()
+        let end = selectionEnd
+        let staged = block?.hasFormulas == true
+        let book = try staged ? Workbook(package: OfficePackage(base: workbook.package, parts: before.parts)) : workbook
+        let target = fill?.destination ?? selection
+        let count = try book.updateCells(target, pasting: block, sheet: index)
+        guard count > 0 else { message = "选区已为空"; return }
+        if staged, let block {
+            var targets: [CellAddress] = []
+            try block.forEachTarget(in: target) { if $1.kind == .formula { targets.append($0) } }
+            try acceptFormulas(in: book, at: targets)
+        }
+        if let range = fill?.combined {
+            inspectCell(CellAddress(row: range.rows.lowerBound, column: range.columns.lowerBound))
+            selectionEnd = CellAddress(row: range.rows.upperBound, column: range.columns.upperBound)
+        } else {
+            inspectCell(address)
+            selectionEnd = end
+        }
+        let action = fill != nil ? "填充" : (block == nil ? "清空" : "粘贴")
+        markChanged("已\(action) \(count) 个单元格，按 ⌘S 保存", before: before)
+        if !staged { recalculate(book) }
+    }
+
+    func openSheetFilter() {
+        do {
+            try commit()
+            guard let sheet else { return }
             let options = try sheet.options(for: address)
             filterOptions = options
             filterSelection = options.selected
@@ -366,30 +813,88 @@ final class Workspace: ObservableObject {
     func applySheetFilter() {
         guard let options = filterOptions, case .workbook(let workbook) = editor else { return }
         do {
+            let before = capture()
             try workbook.filter(options, values: filterSelection, sheet: index)
+            selectionEnd = nil
             showSheetFilter = false
             if let sheet, sheet.isHidden(address.row) {
                 inspectCell(CellAddress(row: options.range.first.row, column: options.column))
             }
-            markChanged("已更新筛选，按 ⌘S 保存")
+            markChanged("已更新筛选，按 ⌘S 保存", before: before)
         } catch { show(error, title: "无法应用筛选") }
     }
 
     func clearSheetFilter() {
-        guard case .workbook(let workbook) = editor else { return }
+        guard case .workbook = editor else { return }
         do {
             try commit()
+            guard case .workbook(let workbook) = editor else { return }
+            let before = capture()
             try workbook.clearFilters(sheet: index)
+            selectionEnd = nil
             showSheetFilter = false
-            markChanged("已清除筛选，按 ⌘S 保存")
+            markChanged("已清除筛选，按 ⌘S 保存", before: before)
         } catch { show(error, title: "无法清除筛选") }
     }
 
-    private func markChanged(_ status: String) {
+    private func markChanged(_ status: String, before: HistoryItem?) {
+        if let before { past.append(before) }
+        future.removeAll()
+        discarded = nil
+        lastTyping = .distantPast
+        stateID = UUID()
+        trimHistory()
         fileChanged = true
         revision += 1
         if lastQuery != nil, officeSearchScope != nil { resetFind() }
         message = status
+    }
+
+    @Published private(set) var slideCanvas: SlideCanvas?
+    private var typingTarget: String?
+
+    func slideLoading(_ busy: Bool) { previewBusy = busy }
+    func slideZoom(_ value: Int) { if zoomPercent != value { zoomPercent = value } }
+
+    func slideFailed() {
+        guard let canvas = slideCanvas, case .presentation(let deck) = editor else { return }
+        canvas.stop()
+        slideCanvas = nil
+        message = "直接编辑暂不可用，可用右侧列表修改文字。"
+        startPreview(.slides, snapshot: deck.previewSnapshot)
+    }
+
+    private func repaintSlide(_ deck: Presentation) {
+        if let canvas = slideCanvas { canvas.show(reload: true) }
+        else { startPreview(.slides, snapshot: deck.previewSnapshot) }
+    }
+
+    func selectObject(_ id: String) {
+        guard !hasDraft, let item = slide?.pageObjects.first(where: { $0.id == id }) else { return }
+        if let run = item.paragraphs.lazy.compactMap({ $0.first }).first { inspectRun(run) }
+    }
+
+    func transformObject(_ id: String, from old: [Int], to next: [Int]) throws {
+        guard case .presentation(let deck) = editor, old != next else { return }
+        let before = capture()
+        try deck.setFrame(slide: index, id: id, from: old, to: next)
+        markChanged(old.suffix(2) == next.suffix(2) ? "已移动对象，按 ⌘S 保存" : "已调整大小，按 ⌘S 保存", before: before)
+    }
+
+    func typeSlide(_ id: String, paragraph: Int, original: String, range: NSRange, replacement: String) throws {
+        guard case .presentation(let deck) = editor, !hasDraft else { throw OfficeError("请先应用右侧的文字修改。") }
+        let target = "\(index):\(id):\(paragraph)"
+        let now = Date()
+        let group = target == typingTarget && stateID != savedID && now.timeIntervalSince(lastTyping) < 1.2 &&
+            (range.location == caret || NSMaxRange(range) == caret) && range.length <= 1 && replacement.utf16.count <= 2
+        let before = group ? nil : capture()
+        let run = try deck.type(slide: index, id: id, paragraph: paragraph, original: original,
+                                range: range, replacement: replacement)
+        inspectRun(run)
+        markChanged("已修改幻灯片文字，按 ⌘S 保存", before: before)
+        lastTyping = now
+        typingTarget = target
+        caret = range.location + replacement.utf16.count
     }
 
     func selectSlide(_ newIndex: Int) {
@@ -402,6 +907,7 @@ final class Workspace: ObservableObject {
             slide = next
             inspectRun(next.runs.isEmpty ? nil : 0)
             updateSlideImages(presentation)
+            slideCanvas?.show()
         } catch { show(error, title: "无法切换幻灯片") }
     }
 
@@ -409,9 +915,12 @@ final class Workspace: ObservableObject {
         guard case .presentation(let presentation) = editor, presentation.paths.indices.contains(index + step) else { return }
         do {
             try commit()
+            let before = capture()
             try presentation.move(from: index, to: index + step)
             index += step
-            markChanged("已调整页序，按 ⌘S 保存")
+            if previewBusy { slideCanvas?.show(reload: true) }
+            else { slideCanvas?.changed() }
+            markChanged("已调整页序，按 ⌘S 保存", before: before)
         } catch { show(error, title: "无法调整页序") }
     }
 
@@ -438,9 +947,11 @@ final class Workspace: ObservableObject {
         do {
             try commit()
             let image = try SlideImage(source)
+            let before = capture()
             try presentation.replaceImage(slide: index, picture: picture, with: image)
             slideImages[picture] = NSImage(data: image.data)
-            markChanged("已更换图片，按 ⌘S 保存并刷新页面")
+            markChanged("已更换图片，按 ⌘S 保存", before: before)
+            repaintSlide(presentation)
         } catch { show(error, title: "无法更换图片") }
     }
 
@@ -450,14 +961,16 @@ final class Workspace: ObservableObject {
     }
 
     func selectRun(_ run: Int) {
-        guard run != selectedRun else { return }
+        guard run != selectedRun else { slideCanvas?.highlight(run); return }
         do {
             try commit()
             inspectRun(run)
+            slideCanvas?.highlight(run)
         } catch { show(error, title: "无法切换文字片段") }
     }
 
     private func loadDraft(_ text: String, kind: CellKind = .text) {
+        discarded = nil
         baselineText = text
         baselineKind = kind
         draftText = text
@@ -472,10 +985,20 @@ final class Workspace: ObservableObject {
 
     private func commit() throws {
         guard hasDraft else { return }
+        let before = capture()
+        var validated = false
         switch editor {
         case .workbook(let workbook):
-            try workbook.edit(address, sheet: index, text: draftText, kind: draftKind)
-            cellValue = sheet?.value(address) ?? CellValue()
+            if draftKind == .formula && !draftText.isEmpty {
+                // A failed parse or unsupported function must not replace a working formula.
+                let next = try Workbook(package: OfficePackage(base: workbook.package, parts: before.parts))
+                try next.edit(address, sheet: index, text: draftText, kind: .formula)
+                try acceptFormulas(in: next, at: [address])
+                validated = true
+            } else {
+                try workbook.edit(address, sheet: index, text: draftText, kind: draftKind, replaceFormula: true)
+            }
+            inspectCell(address)
         case .presentation(let presentation):
             guard let selectedRun else { return }
             try presentation.edit(slide: index, run: selectedRun, text: draftText)
@@ -484,7 +1007,54 @@ final class Workspace: ObservableObject {
         }
         baselineText = draftText
         baselineKind = draftKind
-        markChanged("有未保存的更改")
+        markChanged("有未保存的更改", before: before)
+        if !validated, case .workbook(let workbook) = editor { recalculate(workbook) }
+        if case .presentation(let presentation) = editor {
+            repaintSlide(presentation)
+        }
+    }
+
+    private func acceptFormulas(in next: Workbook, at addresses: [CellAddress]) throws {
+        let request = spreadsheetCalculator.start(next.package.snapshot(updating: next.previewParts)) { _ in }
+        request.waitUntilFinished()
+        guard let result = try request.result?.get(), let values = result[next.sheets[index].path]?.values,
+              addresses.allSatisfy({ values[$0] != nil }) else {
+            throw OfficeError("无法计算该公式，请检查引用和函数。")
+        }
+        try next.applyCalculation(result)
+        let grid = try next.worksheet(index)
+        spreadsheetCalculation?.cancel()
+        spreadsheetCalculation = nil
+        sheet = grid
+        editor = .workbook(next)
+        calculationMessage = "公式已离线重算"
+    }
+
+    private func recalculate(_ workbook: Workbook) {
+        spreadsheetCalculation?.cancel()
+        calculationMessage = "正在离线重算公式…"
+        spreadsheetCalculation = spreadsheetCalculator.start(workbook.package.snapshot(updating: workbook.previewParts)) {
+            [weak self, weak workbook] request in
+            if let workbook { self?.completeCalculation(request, workbook: workbook) }
+        }
+    }
+
+    private func completeCalculation(_ request: SpreadsheetCalculation, workbook: Workbook) {
+        guard request === spreadsheetCalculation, case .workbook(let current) = editor, current === workbook else { return }
+        spreadsheetCalculation = nil
+        defer { if showSheetLayout { previewSheet(workbook) } }
+        do {
+            let result = try request.result?.get() ?? [:]
+            try workbook.applyCalculation(result)
+            calculationMessage = result.isEmpty ? "" : "公式已离线重算"
+            if !result.isEmpty {
+                if !hasDraft, let sheet { cellValue = sheet.value(address) }
+                revision += 1
+                if lastQuery != nil { resetFind() }
+            }
+        } catch {
+            calculationMessage = "公式未更新 · \(error.localizedDescription)"
+        }
     }
 
     @discardableResult
@@ -494,17 +1064,28 @@ final class Workspace: ObservableObject {
             guard fileChanged else { return true }
             switch editor {
             case .workbook(let workbook):
+                if let request = spreadsheetCalculation {
+                    // Save must include the results of the most recently committed input.
+                    request.waitUntilFinished()
+                    completeCalculation(request, workbook: workbook)
+                }
+                try preserveHistory()
                 try workbook.save()
-                if showSheetLayout { startPreview(.sheets) }
+                if showSheetLayout && preview == nil { previewSheet(workbook) }
             case .presentation(let presentation):
+                try preserveHistory()
                 try presentation.save()
-                startPreview(.slides)
+                if slideCanvas == nil { startPreview(.slides) }
+                else if previewBusy { slideCanvas?.show(reload: true) }
             case .pdf(let pdf): try pdf.save()
             case .word:
+                try preserveHistory()
                 try word?.save()
-                startPreview(.word)
-            case nil: return true
+                if wordCanvas == nil { startPreview(.word) }
+            case .quickLook, nil: return true
             }
+            savedID = stateID
+            lastTyping = .distantPast
             fileChanged = false
             message = "已保存到原文件"
             return true
@@ -539,7 +1120,9 @@ final class Workspace: ObservableObject {
 
     private func reflectState() { window?.isDocumentEdited = isDirty }
 
-    private func startPreview(_ format: LibreOffice.PreviewFormat, draft: [String: Data] = [:]) {
+    private enum PreviewFormat { case word, slides }
+
+    private func startPreview(_ format: PreviewFormat, snapshot: OfficePackage.Snapshot? = nil) {
         guard let url else { return }
         let paths: [String]
         if case .presentation(let presentation) = editor {
@@ -550,35 +1133,56 @@ final class Workspace: ObservableObject {
         let id = UUID()
         previewID = id
         previewWork?.cancel()
+        layout?.cancel()
+        layout = nil
         previewBusy = true
-        if format == .word {
+        if format == .word && wordCanvas == nil {
             wordPreviewData = nil
             hasPDFSelection = false
             pdfView?.clearSelection()
         }
         if preview == nil { previewMessage = "正在生成版面预览…" }
-        guard let application = LibreOffice.application else {
-            previewMessage = "找不到 LibreOffice，无法生成预览。"
-            previewBusy = false
-            return
+        let complete: (Result<Data, Error>) -> Void = { [weak self] result in
+            guard let self, self.previewID == id else { return }
+            self.layout = nil
+            self.previewWork = nil
+            self.previewBusy = false
+            do {
+                let data = try result.get()
+                guard let document = PDFDocument(data: data), document.pageCount > 0,
+                      format != .slides || document.pageCount == paths.count else {
+                    throw OfficeError("无法读取完整的版面预览。")
+                }
+                self.previewPaths = paths
+                self.preview = document
+                if format == .word {
+                    self.wordPreviewData = data
+                    if self.wordCanvas == nil { self.resetFind() }
+                    if self.exportWhenReady {
+                        self.exportWhenReady = false
+                        self.exportWordPDF()
+                    }
+                }
+                self.previewMessage = ""
+            } catch {
+                self.preview = nil
+                self.previewMessage = error.localizedDescription
+                if self.wordCanvas != nil {
+                    self.exportWhenReady = false
+                    self.message = error.localizedDescription
+                }
+            }
         }
         let item = DispatchWorkItem { [weak self] in
-            let result = Result { try LibreOffice.render(url, as: format, using: application, draft: draft) }
+            let result = Result { try OfficeLayout.Input(url, snapshot: snapshot) }
             DispatchQueue.main.async {
                 guard let self, self.previewID == id else { return }
-                self.previewBusy = false
                 switch result {
-                case .success(let data):
-                    self.previewPaths = paths
-                    self.preview = PDFDocument(data: data)
-                    if format == .word, self.preview != nil {
-                        self.wordPreviewData = data
-                        self.resetFind()
-                    }
-                    self.previewMessage = self.preview == nil ? "无法读取版面预览。" : ""
-                case .failure(let error):
-                    self.preview = nil
-                    self.previewMessage = error.localizedDescription
+                case .success(let input):
+                    let layout = OfficeLayout()
+                    self.layout = layout
+                    layout.render(input, completion: complete)
+                case .failure(let error): complete(.failure(error))
                 }
             }
         }
@@ -586,30 +1190,36 @@ final class Workspace: ObservableObject {
         previewQueue.async(execute: item)
     }
 
-    func openInLibreOffice() {
-        guard let url else { return }
-        if isDirty {
-            let alert = NSAlert()
-            alert.messageText = "先保存更改，再交给 LibreOffice？"
-            alert.addButton(withTitle: "保存并打开")
-            alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn, save() else { return }
-        }
-        sendToLibreOffice(url)
-    }
-
-    private func sendToLibreOffice(_ target: URL) {
-        guard let application = LibreOffice.application else {
-            show(OfficeError("未找到已安装的 LibreOffice。"), title: "无法打开 LibreOffice")
+    private func previewSheet(_ workbook: Workbook) {
+        sheetPreviewTask?.cancel()
+        let id = UUID()
+        previewID = id
+        preview = nil
+        pdfPage = 1
+        previewBusy = true
+        guard spreadsheetCalculation == nil else {
+            previewMessage = "正在等待公式重算…"
             return
         }
-        let configuration = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.open([target], withApplicationAt: application, configuration: configuration) { [weak self] app, error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if let error { self.show(error, title: "LibreOffice 打开失败"); return }
-                self.message = "已用 LibreOffice 打开"
-                if target == self.url, !self.isDirty { self.reset(to: nil, editor: nil) }
+        previewMessage = "正在生成工作表版式…"
+        let path = workbook.sheets[index].path
+        let snapshot = workbook.package.snapshot(updating: workbook.previewParts)
+        sheetPreviewTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let result = Result { try SheetPreview.render(snapshot, path: path) }
+            guard !Task.isCancelled else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.previewID == id, self.showSheetLayout else { return }
+                self.sheetPreviewTask = nil
+                self.previewBusy = false
+                do {
+                    guard let doc = PDFDocument(data: try result.get()), doc.pageCount > 0 else {
+                        throw OfficeError("工作表版式生成失败。")
+                    }
+                    self.preview = doc
+                    self.previewMessage = ""
+                } catch {
+                    self.previewMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -633,7 +1243,13 @@ final class Workspace: ObservableObject {
     }
 
     func setZoom(_ percent: Int) {
-        if showingGrid {
+        if let slideCanvas {
+            zoomPercent = max(10, min(500, percent))
+            slideCanvas.zoom(.manual, percent: zoomPercent)
+        } else if let wordCanvas {
+            zoomPercent = max(10, min(500, percent))
+            wordCanvas.zoom(zoomPercent)
+        } else if showingGrid {
             let clamped = max(25, min(300, percent))
             if gridZoomPercent != clamped { gridZoomPercent = clamped }
         } else if let document = canvasDocument, let view = pdfView, view.document === document {
@@ -645,6 +1261,10 @@ final class Workspace: ObservableObject {
     func fitZoom(_ zoom: PageZoom) {
         if zoom == .manual {
             setZoom(100)
+        } else if let slideCanvas {
+            slideCanvas.zoom(zoom)
+        } else if let wordCanvas {
+            wordCanvas.fitPage(zoom)
         } else if let document = canvasDocument, let view = pdfView, view.document === document {
             view.fit(zoom)
             updatePDFNavigation(view)
@@ -659,7 +1279,7 @@ final class Workspace: ObservableObject {
         }
     }
 
-    var canSearch: Bool { officeSearchScope != nil || readablePDF != nil }
+    var canSearch: Bool { officeSearchScope != nil || readablePDF != nil || wordCanvas != nil }
     var hasSearched: Bool { lastQuery != nil }
 
     var workbookFindHits: [DocumentSearchHit] {
@@ -674,6 +1294,7 @@ final class Workspace: ObservableObject {
     }
 
     func closeFind() {
+        wordCanvas?.find("", 1)
         showFind = false
         if readablePDF != nil { pdfView?.clearSelection() }
         resetFind()
@@ -700,13 +1321,18 @@ final class Workspace: ObservableObject {
             resetFind()
             return
         }
-        if officeSearchScope != nil {
+        if let wordCanvas { wordCanvas.find(query, direction) }
+        else if officeSearchScope != nil {
             searchOffice(query, direction: direction)
         } else if let document = readablePDF, let view = pdfView, view.document === document {
             if lastQuery != query || searchedDocument !== document {
                 searchedDocument = document
                 lastQuery = query
-                found = document.findString(query, withOptions: [.caseInsensitive, .diacriticInsensitive])
+                if case .word = editor {
+                    found = WordPreviewText.find(query, in: document)
+                } else {
+                    found = document.findString(query, withOptions: [.caseInsensitive, .diacriticInsensitive])
+                }
                 findCount = found.count
                 findPosition = 0
             }
@@ -837,9 +1463,14 @@ final class Workspace: ObservableObject {
         return result
     }
 
-    var canExportWordPDF: Bool { wordPreviewData != nil && !isDirty }
+    var canExportWordPDF: Bool { (wordPreviewData != nil || wordCanvas != nil) && !isDirty }
 
     func exportWordPDF() {
+        if canExportWordPDF && wordCanvas != nil && wordPreviewData == nil {
+            exportWhenReady = true
+            if !previewBusy { startPreview(.word, snapshot: word?.previewSnapshot) }
+            return
+        }
         guard canExportWordPDF, let data = wordPreviewData, let url else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
@@ -854,19 +1485,45 @@ final class Workspace: ObservableObject {
     }
 
     func editWordSelection(_ format: WordDocument.Format? = nil, askForSize: Bool = false) {
+        if let canvas = wordCanvas, let word {
+            var choice = format
+            if askForSize {
+                let alert = NSAlert()
+                alert.messageText = "设置选中文字的字号"
+                let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 230, height: 26))
+                field.placeholderString = "字号（6–144 磅）"
+                alert.accessoryView = field
+                alert.window.initialFirstResponder = field
+                alert.addButton(withTitle: "应用")
+                alert.addButton(withTitle: "取消")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                choice = .size(field.integerValue)
+            }
+            guard let choice else { return }
+            do {
+                let before = capture()
+                caret = try canvas.format(choice)
+                invalidateWordPDF()
+                markChanged("已更新文字格式，按 ⌘S 保存", before: before)
+                canvas.redraw(word, caret: caret)
+            } catch { show(error, title: "无法修改选中文字") }
+            return
+        }
         guard canModifyWordSelection, let url, let view = pdfView,
               let selected = view.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
               !selected.isEmpty else { return }
         do {
             let current = try word ?? WordDocument(url)
             word = current
-            let query = selected.replacingOccurrences(of: #"\s*\R\s*"#, with: " ", options: .regularExpression)
+            let query = WordPreviewText.normalize(selected)
+                .replacingOccurrences(of: #"(?<=[\p{Han}])\s*\R\s*(?=[\p{Han}])"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\s*\R\s*"#, with: " ", options: .regularExpression)
             let matches = current.selections(matching: query, allowMixedStyles: format != nil || askForSize)
             guard !matches.isEmpty else {
                 throw OfficeError("请选取同一段内的正文。页眉、批注、字段和部分混合样式选区无法定位。")
             }
             guard matches.count <= 60 else { throw OfficeError("匹配位置过多，请选中更长的文字。") }
-            let directMatches = view.document?.findString(query, withOptions: [.literal]).count ?? 1
+            let directMatches = view.document.map { WordPreviewText.find(query, in: $0).count } ?? 1
             let needsChoice = matches.count != 1 || directMatches > 1
             let alert = NSAlert()
             alert.messageText = askForSize ? "设置选中文字的字号" : format == nil ? "修改选中文字" : "确认要设置格式的位置"
@@ -899,6 +1556,7 @@ final class Workspace: ObservableObject {
                 alert.window.initialFirstResponder = (askForSize || format == nil) ? input : options
                 guard alert.runModal() == .alertFirstButtonReturn else { return }
             }
+            let before = capture()
             let choice = matches[needsChoice ? max(0, options.indexOfSelectedItem) : 0]
             if askForSize {
                 guard let size = Int(input.stringValue.trimmingCharacters(in: .whitespaces)) else {
@@ -911,8 +1569,8 @@ final class Workspace: ObservableObject {
                 guard input.stringValue != query else { return }
                 try current.update(choice, text: input.stringValue)
             }
-            markChanged("已更新选中文字，按 ⌘S 保存")
-            startPreview(.word, draft: current.previewParts)
+            markChanged("已更新选中文字，按 ⌘S 保存", before: before)
+            startPreview(.word, snapshot: current.previewSnapshot)
         } catch { show(error, title: "无法修改选中文字") }
     }
 
@@ -944,13 +1602,15 @@ final class Workspace: ObservableObject {
             alert.window.initialFirstResponder = query
             let choice = alert.runModal()
             guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
+            let before = capture()
             let count = try current.replace(query.stringValue, with: replacement.stringValue, all: choice == .alertSecondButtonReturn)
             guard count > 0 else {
                 message = "未找到可直接替换的匹配文字"
                 return
             }
-            markChanged("已替换 \(count) 处，按 ⌘S 保存")
-            startPreview(.word, draft: current.previewParts)
+            markChanged("已替换 \(count) 处，按 ⌘S 保存", before: before)
+            if let wordCanvas { invalidateWordPDF(); wordCanvas.redraw(current) }
+            else { startPreview(.word, snapshot: current.previewSnapshot) }
         } catch { show(error, title: "无法替换正文") }
     }
 
@@ -974,9 +1634,10 @@ final class Workspace: ObservableObject {
     func highlight() {
         guard case .pdf(let pdf) = editor, let view = pdfView, let selection = view.currentSelection else { return }
         do {
+            let before = capture()
             try pdf.addHighlight(selection)
             view.clearSelection()
-            pdfChanged("已添加高亮")
+            pdfChanged("已添加高亮", before: before)
         } catch { show(error, title: "添加高亮失败") }
     }
 
@@ -996,8 +1657,9 @@ final class Workspace: ObservableObject {
         let contents = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard result == .alertFirstButtonReturn, !contents.isEmpty else { return }
         do {
+            let before = capture()
             try pdf.addNote(contents, page: page)
-            pdfChanged("已添加批注")
+            pdfChanged("已添加批注", before: before)
         } catch { show(error, title: "添加批注失败") }
     }
 
@@ -1011,15 +1673,14 @@ final class Workspace: ObservableObject {
         panel.prompt = "合并"
         guard panel.runModal() == .OK else { return }
         do {
+            let before = capture()
             try pdf.merge(panel.urls)
-            pdfChanged("已追加 \(panel.urls.count) 个 PDF")
+            pdfChanged("已追加 \(panel.urls.count) 个 PDF", before: before)
         } catch { show(error, title: "合并失败") }
     }
 
-    private func pdfChanged(_ description: String) {
-        fileChanged = true
-        message = description + "，按 ⌘S 保存"
-        revision += 1
+    private func pdfChanged(_ description: String, before: HistoryItem) {
+        markChanged(description + "，按 ⌘S 保存", before: before)
         pdfView?.layoutDocumentView()
         pdfView?.documentView?.needsDisplay = true
     }

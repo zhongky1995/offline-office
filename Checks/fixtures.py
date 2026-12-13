@@ -65,6 +65,16 @@ office("样例.xlsx", "xl/workbook.xml", {
 })
 
 
+office("无样式.xlsx", "xl/workbook.xml", {
+    "xl/workbook.xml": f'<workbook xmlns="{sheet}" xmlns:r="{rel}"><sheets><sheet name="数据" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels": relations(("rId1", "worksheet", "worksheets/sheet1.xml")),
+    "xl/worksheets/sheet1.xml": f'<worksheet xmlns="{sheet}"><sheetData><row r="1"><c r="A1"><v>46002</v></c></row></sheetData></worksheet>',
+}, {
+    "xl/workbook.xml": "spreadsheetml.sheet.main",
+    "xl/worksheets/sheet1.xml": "spreadsheetml.worksheet",
+})
+
+
 def sample_image(alternate=False):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -123,6 +133,7 @@ picture = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 
 word_main = f'''<w:document xmlns:w="{word}" xmlns:r="{rel}" xmlns:wp="{wp}" xmlns:a="{draw}" xmlns:pic="{picture}"><w:body>
 <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Local Word preview</w:t></w:r></w:p>
+<w:p><w:r><w:t>第一页正文</w:t></w:r></w:p>
 <w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Project </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>Alpha</w:t></w:r></w:p>
 <w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Mixed </w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>Color</w:t></w:r></w:p>
 <w:tbl><w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblBorders>
@@ -138,7 +149,7 @@ word_main = f'''<w:document xmlns:w="{word}" xmlns:r="{rel}" xmlns:wp="{wp}" xml
 </pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
 <w:p><w:r><w:br w:type="page"/></w:r></w:p>
 <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Second page text</w:t></w:r></w:p>
-<w:sectPr><w:headerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/>
+<w:sectPr><w:footerReference w:type="default" r:id="rId4"/><w:headerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/>
 <w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080" w:header="450" w:footer="450" w:gutter="0"/></w:sectPr>
 </w:body></w:document>'''
 word_styles = f'''<w:styles xmlns:w="{word}">
@@ -151,12 +162,19 @@ office("阅读样例.docx", "word/document.xml", {
     "word/document.xml": word_main,
     "word/styles.xml": word_styles,
     "word/header1.xml": f'<w:hdr xmlns:w="{word}"><w:p><w:r><w:t>Layout sample header</w:t></w:r></w:p></w:hdr>',
+    "word/footer1.xml": f'<w:ftr xmlns:w="{word}"><w:p><w:fldSimple w:instr="PAGE"/></w:p></w:ftr>',
     "word/media/sample.png": sample_image(),
     "word/_rels/document.xml.rels": relations(("rId1", "styles", "styles.xml"),
-                                               ("rId2", "header", "header1.xml"),
+                                               ("rId2", "header", "header1.xml"), ("rId4", "footer", "footer1.xml"),
                                                ("rId3", "image", "media/sample.png")),
 }, {"word/document.xml": "wordprocessingml.document.main", "word/styles.xml": "wordprocessingml.styles",
-    "word/header1.xml": "wordprocessingml.header"})
+    "word/header1.xml": "wordprocessingml.header", "word/footer1.xml": "wordprocessingml.footer"})
+
+paragraphs = "".join(f"<w:p><w:r><w:t>Paragraph [{i}]</w:t></w:r></w:p>" for i in range(1, 81))
+office("长文.docx", "word/document.xml", {
+    "word/document.xml": f'<w:document xmlns:w="{word}"><w:body>{paragraphs}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>',
+    "word/_rels/document.xml.rels": relations(),
+}, {"word/document.xml": "wordprocessingml.document.main"})
 
 
 def pdf(path, text):

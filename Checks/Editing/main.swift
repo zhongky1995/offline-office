@@ -1,0 +1,648 @@
+import WebKit
+import AppKit
+import PDFKit
+import SwiftUI
+
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+let excel = dir.appendingPathComponent("样例.xlsx")
+let docx = dir.appendingPathComponent("阅读样例.docx")
+let w = Workspace()
+func expect(_ condition: Bool, _ message: String) {
+    guard condition else { print("FAILED", message, w.message, w.calculationMessage); exit(1) }
+}
+func cell(_ label: String) -> CellAddress { CellAddress(label)! }
+func read(_ label: String) -> String { w.sheet!.display(cell(label)) }
+func book(_ label: String) throws -> CellValue { try Workbook(excel).worksheet(0).value(cell(label)) }
+func ready() {
+    let limit = Date().addingTimeInterval(20)
+    while w.calculationMessage.contains("正在") && Date() < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+    expect(!w.calculationMessage.contains("未更新"), "offline recalculation")
+}
+func testGrid() throws {
+    let sample = dir.appendingPathComponent("grid.xlsx")
+    try FileManager.default.copyItem(at: excel, to: sample)
+    w.open(sample)
+    let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1090, height: 694), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    win.contentView = NSHostingView(rootView: WorkspaceView(workspace: w))
+    w.window = win
+    func pause() {
+        win.contentView!.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+    }
+    func findTable(_ view: NSView) -> SheetGrid.GridTable? {
+        if let table = view as? SheetGrid.GridTable { return table }
+        for child in view.subviews { if let table = findTable(child) { return table } }
+        return nil
+    }
+    pause()
+    guard let table = findTable(win.contentView!) else { fatalError("missing table") }
+    func mouse(_ type: NSEvent.EventType, _ col: Int, _ row: Int, _ count: Int = 1, _ grip: Bool = false, option: Bool = false) {
+        guard let table = findTable(win.contentView!) else { fatalError("missing current grid") }
+        let box = table.frameOfCell(atColumn: col, row: row)
+        let p = table.convert(NSPoint(x: grip ? box.maxX - 4 : box.midX, y: grip ? box.maxY - 4 : box.midY), to: nil)
+        let event = NSEvent.mouseEvent(with: type, location: p, modifierFlags: option ? [.option] : [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: count, pressure: 1)!
+        if type == .leftMouseDown { table.mouseDown(with: event) }
+        else if type == .leftMouseUp { table.mouseUp(with: event) }
+        else { table.mouseDragged(with: event) }
+        pause()
+    }
+    func edit(_ col: Int, _ row: Int, _ value: String) -> NSTextView {
+        mouse(.leftMouseDown, col, row)
+        mouse(.leftMouseUp, col, row)
+        mouse(.leftMouseDown, col, row, 2)
+        mouse(.leftMouseUp, col, row, 2)
+        guard let text = win.firstResponder as? NSTextView, text.isFieldEditor else { fatalError("no field editor") }
+        text.insertText(value, replacementRange: NSRange(location: 0, length: text.string.utf16.count))
+        pause()
+        expect(w.draftText == value, "live typing")
+        return text
+    }
+    let a = edit(2, 1, "145")
+    a.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+    pause()
+    expect(w.address.label == "B3" && read("B2") == "145", "return commits")
+    let invalid = edit(3, 0, "=SUM(B2")
+    invalid.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+    expect(w.hasDraft && w.sheet!.value(cell("C1")).formula == "B1*2", "invalid formula leaves original intact")
+    invalid.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+    pause()
+    let b = edit(3, 0, "=B2+$B$3")
+    b.doCommand(by: #selector(NSResponder.insertTab(_:)))
+    pause()
+    expect(w.address.label == "D1" && read("C1") == "225", "tab, formula")
+    let c = edit(1, 1, "撤销输入")
+    c.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+    pause()
+    expect(read("A2") == "华东" && !w.hasDraft, "escape")
+    _ = edit(1, 1, "区域1")
+    mouse(.leftMouseDown, 2, 2)
+    mouse(.leftMouseDragged, 1, 1)
+    mouse(.leftMouseUp, 1, 1)
+    expect(read("A2") == "区域1" && w.selection.label == "A2:B3", "click commits and reverse drag")
+    expect((table.view(atColumn: 1, row: 1, makeIfNecessary: false) as? SheetGrid.GridLabel)?.inRange == true, "highlight")
+    expect(win.firstResponder === table && table.responds(to: #selector(NSText.copy(_:))) && table.responds(to: #selector(NSText.paste(_:))), "grid clipboard responder")
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    w.copyCells(to: board)
+    expect(board.string(forType: .string) == "区域1\t145\n华南\t80", "TSV")
+    mouse(.leftMouseDown, 5, 4)
+    mouse(.leftMouseUp, 5, 4)
+    w.pasteCells(from: board)
+    pause()
+    expect(read("F6") == "区域1" && read("G7") == "80", "paste rectangle")
+    mouse(.leftMouseDown, 2, 1)
+    mouse(.leftMouseDragged, 3, 0)
+    mouse(.leftMouseUp, 3, 0)
+    table.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1, windowNumber: win.windowNumber, context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51)!)
+    expect(read("B1").isEmpty && read("B2").isEmpty && w.sheet!.value(cell("C1")).formula == nil, "delete rectangle")
+    w.undo()
+    expect(read("B2") == "145" && read("C1") == "225", "single undo")
+    w.undo(true)
+    expect(read("B2").isEmpty, "single redo")
+    w.undo()
+    pause()
+    w.selectCell(cell("C1"))
+    w.copyCells(to: board)
+    w.selectCell(cell("H5"))
+    w.extendSelection(to: cell("H6"))
+    w.pasteCells(from: board)
+    expect(w.sheet!.value(cell("H6")).formula == "G7+$B$3" && read("H6") == "160", "relative formula paste")
+    pause()
+    _ = edit(1, 0, "0012")
+    expect(w.save(), "save active editor")
+    pause()
+    let saved = try Workbook(sample).worksheet(0)
+    expect(saved.display(cell("A1")) == "0012" && saved.display(cell("H6")) == "160", "reopen saved values")
+    expect(saved.cellStyle(cell("A1")).fill != nil && saved.cellStyle(cell("B1")).number == 2, "styles after undo and save")
+    expect(win.firstResponder === table, "save returns focus to grid")
+    w.selectCell(cell("B3"))
+    w.extendSelection(to: cell("B6"))
+    w.copyCells(to: board)
+    expect(try ClipboardGrid.rows(from: board.string(forType: .string)!) == [["80"], [""], [""]], "copy skips hidden row")
+    try w.sheet!.edit(cell("C4"), text: "隐藏", kind: .text)
+    board.clearContents()
+    board.setString("007", forType: .string)
+    w.selectCell(cell("C6"))
+    w.extendSelection(to: cell("D7"))
+    w.pasteCells(from: board)
+    expect(read("C6") == "007" && read("D7") == "007", "fill selection, preserve leading zeros")
+    w.selectCell(cell("C3"))
+    w.extendSelection(to: cell("D6"))
+    w.clearCells()
+    expect(read("D3").isEmpty && read("C6").isEmpty && read("C4") == "隐藏", "clear visible only")
+    w.closeFileWithoutPrompt()
+    let styledFile = dir.appendingPathComponent("format.xlsx")
+    try FileManager.default.copyItem(at: excel, to: styledFile)
+    w.open(styledFile)
+    pause()
+    func style(_ label: String) -> SheetCellStyle { w.sheet!.cellStyle(cell(label)) }
+    w.selectCell(cell("A1"))
+    w.extendSelection(to: cell("C3"))
+    let originalStyle = style("C1")
+    for change in [SheetFormat.family("Helvetica"), .size(13), .bold(true), .italic(true), .underline(true),
+                   .textColor("145342"), .fill("CCFBF1"), .horizontal("center"), .vertical("center"),
+                   .wrap(true), .border(.all), .number(.decimal)] {
+        w.formatCells(change)
+    }
+    pause()
+    expect(style("C1").typeface.bold && style("A1").typeface.family == "Helvetica", "format entire range")
+    expect(style("B2").wrap && style("B2").vertical == "center" && style("C3").horizontal == .center, "alignment and empty cell")
+    expect(style("B1").edges.count == 4 && style("C1").number == 2 && style("A1").typeface.underlined, "borders and number")
+    expect(style("D1").typeface.family == originalStyle.typeface.family && style("D1").fill == nil, "unselected style not mutated")
+    expect(w.sheet!.value(cell("C1")).formula == "B1*2" && read("B1") == "12", "data intact")
+    expect(w.save(), "save format")
+    w.undo()
+    expect(style("C1").number == 0 && style("C1").edges.count == 4, "undo style after save")
+    w.undo(true)
+    expect(style("C1").number == 2 && !w.isDirty, "redo style")
+    pause()
+    mouse(.leftMouseDown, 3, 0)
+    mouse(.leftMouseUp, 3, 0)
+    expect(w.selection.label == "C1", "choose fill source")
+    mouse(.leftMouseDown, 3, 0, 1, true)
+    mouse(.leftMouseDragged, 3, 2)
+    expect(read("C2").isEmpty, "preview does not change data")
+    mouse(.leftMouseUp, 3, 2)
+    expect(read("C2") == "240" && read("C3") == "160" && w.selection.label == "C1:C3", "drag handle and calculate")
+    expect(w.sheet!.value(cell("C2")).formula == "B2*2", "drag translation")
+    w.undo()
+    expect(read("C2").isEmpty && read("C3").isEmpty, "undo whole fill")
+    w.undo(true)
+    expect(read("C3") == "160", "redo fill")
+    pause()
+    w.selectCell(cell("C2"))
+    w.extendSelection(to: cell("C3"))
+    pause()
+    mouse(.leftMouseDown, 3, 2, 1, true)
+    mouse(.leftMouseDragged, 4, 2)
+    mouse(.leftMouseUp, 4, 2)
+    expect(read("D2") == "480" && read("D3") == "320", "multi-cell source horizontal drag")
+    expect(style("D2").number == 10 && style("D3").number == 164, "destination styles survive fill")
+    w.formatCells(.number(.currency))
+    w.formatCells(.border(.thick))
+    expect(w.selectedGridText.contains("¥") && w.selectedGridText.contains("240.00"), "currency display")
+    expect(style("C2").edges["left"]?.style == "thick" && style("C2").edges["right"]?.style == "thin", "outside edges")
+    expect(w.save(), "save fill")
+    let fresh = try Workbook(styledFile).worksheet(0)
+    expect(fresh.value(cell("D3")).formula == "C3*2" && fresh.display(cell("D3")) == "320", "saved formula/result")
+    expect(fresh.cellStyle(cell("C2")).typeface.italic && fresh.cellStyle(cell("D3")).edges["bottom"]?.style == "thick", "styles saved")
+    expect(fresh.cellStyle(cell("B1")).typeface.color != nil && fresh.cellStyle(cell("C2")).fill != nil, "colors saved")
+    print("Excel format and fill handle OK")
+    w.closeFileWithoutPrompt()
+    let seriesFile = dir.appendingPathComponent("series.xlsx")
+    try FileManager.default.copyItem(at: excel, to: seriesFile)
+    w.open(seriesFile)
+    pause()
+    board.clearContents()
+    board.setString("1\t45322\n2\t45351", forType: .string)
+    w.selectCell(cell("A6"))
+    w.pasteCells(from: board)
+    w.selectCell(cell("B6"))
+    w.extendSelection(to: cell("B7"))
+    w.formatCells(.number(.date))
+    w.selectCell(cell("A6"))
+    w.extendSelection(to: cell("B7"))
+    pause()
+    mouse(.leftMouseDown, 2, 5, 1, true)
+    mouse(.leftMouseDragged, 2, 8)
+    expect(read("A8").isEmpty && read("B8").isEmpty, "series preview does not edit")
+    mouse(.leftMouseUp, 2, 8)
+    expect(read("A8") == "3" && read("A10") == "5" && read("B10") == "45443", "numeric and monthly handle")
+    expect(w.save(), "save date sequence")
+    let loaded = try Workbook(seriesFile).worksheet(0)
+    expect(loaded.gridDisplay(cell("B10"), style: loaded.cellStyle(cell("B10"))).text == "2024-05-31", "saved month-end format")
+    w.undo()
+    expect(read("A8").isEmpty && read("B10").isEmpty && style("B10").number == 0, "one undo after save")
+    w.undo(true)
+    expect(read("B10") == "45443" && style("B10").number == 164 && !w.isDirty, "series redo")
+    w.selectCell(cell("A6"))
+    w.extendSelection(to: cell("B7"))
+    pause()
+    mouse(.leftMouseDown, 2, 5, 1, true, option: true)
+    mouse(.leftMouseDragged, 2, 8, option: true)
+    mouse(.leftMouseUp, 2, 8, option: true)
+    expect(read("A10") == "1" && read("B10") == "45322", "option-drag repeats seeds")
+    print("Excel handle series, save and history OK")
+    w.closeFileWithoutPrompt()
+    w.window = nil
+    win.contentView = nil
+    print("Excel grid OK")
+}
+try testGrid()
+
+func testGridPanes() throws {
+    let sample = dir.appendingPathComponent("panes.xlsx")
+    try FileManager.default.copyItem(at: excel, to: sample)
+    w.open(sample)
+    let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1090, height: 694), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    win.contentView = NSHostingView(rootView: WorkspaceView(workspace: w))
+    w.window = win
+    func pause() {
+        win.contentView!.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+    }
+    func findTable(_ view: NSView) -> SheetGrid.GridTable? {
+        if let table = view as? SheetGrid.GridTable { return table }
+        for child in view.subviews { if let table = findTable(child) { return table } }
+        return nil
+    }
+    pause()
+    guard let table = findTable(win.contentView!) else { fatalError("missing table") }
+    let clipboard = NSPasteboard.withUniqueName()
+    defer { clipboard.releaseGlobally() }
+    clipboard.clearContents()
+    let records = (12...85).map { row in (1...14).map { col in "R\(row)·\(col)" }.joined(separator: "\t") }.joined(separator: "\n")
+    clipboard.setString(records, forType: .string)
+    w.selectCell(cell("F12"))
+    w.pasteCells(from: clipboard)
+    clipboard.clearContents()
+    clipboard.setString((12...85).map { "条目\($0)" }.joined(separator: "\n"), forType: .string)
+    w.selectCell(cell("A12"))
+    w.pasteCells(from: clipboard)
+    clipboard.clearContents()
+    clipboard.setString((1...14).map { "项目\($0)" }.joined(separator: "\t"), forType: .string)
+    w.selectCell(cell("F1"))
+    w.pasteCells(from: clipboard)
+    ready()
+    w.selectCell(cell("A6"))
+    w.typeInCell("合并表头 · 客户列表")
+    expect(w.finishCellEdit(), "enter header")
+    w.extendSelection(to: cell("D7"))
+    w.mergeCells()
+    w.formatCells(.horizontal("center"))
+    w.formatCells(.vertical("center"))
+    w.formatCells(.fill("CCFBF1"))
+    w.setFreeze(.both)
+    pause()
+    let clip = table.enclosingScrollView!.contentView
+    func scroll(_ x: CGFloat, _ y: CGFloat) {
+        clip.scroll(to: NSPoint(x:x, y:y))
+        table.enclosingScrollView!.reflectScrolledClipView(clip)
+        pause()
+    }
+    func click(_ x: CGFloat, _ y: CGFloat, count: Int = 1) {
+        let point = table.convert(NSPoint(x:x,y:y), to: nil)
+        let event = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber, context: nil, eventNumber: 1, clickCount: count, pressure: 1)!
+        table.mouseDown(with: event)
+        table.mouseUp(with: event)
+        pause()
+    }
+    let c7 = table.frameOfCell(atColumn: 3, row: 5)
+    click(c7.midX,c7.midY,count:2)
+    expect(w.address.label == "A6" && (win.firstResponder as? NSTextView)?.isFieldEditor == true, "merged editor")
+    let input = win.firstResponder as! NSTextView
+    input.insertText("新的合并表头", replacementRange: NSRange(location: 0, length: input.string.utf16.count))
+    pause()
+    input.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+    pause()
+    expect(w.address.label == "A8" && read("A6") == "新的合并表头", "enter skips merged rows")
+    w.selectCell(cell("H17"))
+    pause()
+    scroll(390,300)
+    let port = SheetGrid.PaneGeometry(table).viewport
+    expect(abs((table.headerView?.visibleRect.minX ?? 0) - port.minX) < 1, "column header scroll offset")
+    click(port.minX+90, port.minY+16)
+    expect(w.address.label == "A1" && clip.bounds.minX > 300 && clip.bounds.minY > 200, "frozen corner")
+    let h22 = table.frameOfCell(atColumn: 7, row: 20)
+    click(h22.midX, port.minY+15)
+    expect(w.address.label == "H1" && clip.bounds.minY > 200, "pinned header")
+    click(port.minX+90,h22.midY)
+    expect(w.address.label == "A22" && clip.bounds.minX > 300, "pinned column")
+    w.setZoom(125)
+    pause()
+    let zoomPort = SheetGrid.PaneGeometry(table).viewport
+    click(zoomPort.minX+90, zoomPort.minY+20)
+    expect(w.address.label == "A1", "zoomed corner")
+    w.setZoom(100)
+    w.freezeAtSelection()
+    expect(w.sheet!.frozen == .both, "A1 does not clear panes")
+    w.selectCell(cell("C5"))
+    w.freezeAtSelection()
+    pause()
+    let custom = SheetFreeze(rows: 4, columns: 2)
+    expect(w.sheet!.frozen == custom, "freeze above and left")
+    w.undo()
+    expect(w.sheet!.frozen == .both, "undo freeze")
+    w.undo(true)
+    pause()
+    expect(w.sheet!.frozen == custom, "redo freeze")
+    scroll(390,300)
+    let multi = SheetGrid.PaneGeometry(table)
+    expect(multi.rowCount == 3 && multi.columnCount == 2, "hidden row 4 does not occupy space")
+    expect(multi.displayed(table.frameOfCell(atColumn: 3, row: 3)) == nil, "C5 hidden behind both dividers")
+    let b2 = table.frameOfCell(atColumn: 2, row: 1)
+    let x = multi.viewport.minX + b2.midX, y = multi.viewport.minY + b2.midY
+    click(x, y, count: 2)
+    expect(w.address.label == "B2" && clip.bounds.minX > 300 && clip.bounds.minY > 200, "multi-row corner")
+    guard let edit = win.firstResponder as? NSTextView, edit.isFieldEditor else { fatalError("frozen cell editor") }
+    edit.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+    pause()
+    click(h22.midX, y)
+    expect(w.address.label == "H2" && clip.bounds.minY > 200, "multi-row header")
+    click(x, h22.midY)
+    expect(w.address.label == "B22" && clip.bounds.minX > 300, "multi-column header")
+    click(h22.midX, h22.midY)
+    expect(w.address.label == "H22", "scrollable body")
+    w.selectCell(cell("AC22"))
+    pause()
+    expect(table.handler?.address(row: 20, column: 2) == cell("B22") &&
+           table.handler?.address(row: 20, column: 5) == cell("AC22"), "column page keeps both fixed columns")
+    w.selectCell(cell("B22"))
+    w.extendSelection(to: cell("AC22"))
+    expect(!w.selection.multiple && w.columnStart > 1, "no selections across undisplayed columns")
+    w.selectCell(cell("C5"))
+    pause()
+    expect(w.save(), "save frozen panes")
+    let again = try Workbook(sample).worksheet(0)
+    expect(again.frozen == custom && again.mergedRange(at: cell("D7"))?.label == "A6:D7", "round trip")
+    w.selectCell(cell("D7"))
+    w.mergeCells(unmerge: true)
+    expect(w.sheet!.mergedRange(at: cell("C6")) == nil && read("A6") == "新的合并表头", "unmerge keeps value")
+    w.undo()
+    expect(w.sheet!.mergedRange(at: cell("C6")) != nil, "undo unmerge")
+    w.undo(true)
+    w.selectCell(cell("F1"))
+    w.freezeAtSelection()
+    pause()
+    let leftOnly = SheetGrid.PaneGeometry(table)
+    expect(leftOnly.columnCount == 4 && leftOnly.rowCount == 0, "hidden E and first row selection")
+    w.selectCell(cell("A4")) // hidden row, selection must stay at F1
+    expect(w.address.label == "F1", "cannot target a hidden row")
+    w.selectCell(cell("A3"))
+    w.freezeAtSelection()
+    pause()
+    let topOnly = SheetGrid.PaneGeometry(table)
+    expect(topOnly.rowCount == 2 && topOnly.columnCount == 0, "first column freezes only rows")
+    w.selectCell(cell("XFD85"))
+    w.freezeAtSelection()
+    pause()
+    let oversized = SheetGrid.PaneGeometry(table)
+    expect(oversized.columnCount == 0 && oversized.rowCount == 0 && w.sheet!.frozen.boundary == cell("XFD85"),
+           "oversized panes leave a scrollable viewport")
+    w.setFreeze(.none)
+    expect(w.sheet!.frozen.isEmpty, "unfreeze")
+    w.closeFileWithoutPrompt()
+    w.window = nil
+    win.contentView = nil
+    print("panes OK")
+}
+try testGridPanes()
+
+let original = try FileVersion(excel)
+let x = try Workbook(excel)
+try x.edit(cell("C2"), sheet: 0, text: "=B2+$B$1", kind: .formula)
+try x.edit(cell("C3"), sheet: 0, text: "=B3+$B$1", kind: .formula)
+try x.edit(cell("B2"), sheet: 1, text: "=SUM('费用'!$B$2:B3)", kind: .formula)
+let sorted = try x.applying(.sort(first: 2, last: 3, column: 2, ascending: true), sheet: 0)
+let grid = try sorted.worksheet(0)
+expect(grid.display(cell("A2")) == "华南" && grid.display(cell("B3")) == "120", "numeric sort with complete rows")
+expect(grid.value(cell("C2")).formula == "B2+$B$1", "relative sort")
+let added = try sorted.applying(.rows(3, 1), sheet: 0).applying(.columns(2, 1), sheet: 0)
+expect(try added.worksheet(1).value(cell("B2")).formula == "SUM('费用'!$C$2:C4)", "cross-sheet range")
+expect(try added.worksheet(0).value(cell("D4")).formula == "C4+$C$1", "absolute adjustment")
+expect(try added.worksheet(0).merges.first?.1.label == "C6", "merge expanded")
+let deleted = try added.applying(.columns(2, -1), sheet: 0).applying(.rows(3, -1), sheet: 0)
+expect(try deleted.worksheet(1).value(cell("B2")).formula == "SUM('费用'!$B$2:B3)", "delete range")
+expect((try? deleted.applying(.columns(2, -1), sheet: 0)) == nil, "refuse dangling references")
+expect(try FileVersion(excel) == original, "transaction isolation")
+expect(try SheetChange.rows(2,1).translate(#"IF(A2="A2",LOG10(B4),'其他'!A2)"#, local: true, target: "费用") ==
+       #"IF(A3="A2",LOG10(B5),'其他'!A2)"#, "formula strings and function names")
+expect((try? FormulaEdit.validate("=SUM(A1")) == nil, "invalid formula")
+print("Structural edits OK")
+w.open(excel)
+w.selectCell(cell("C1"))
+expect(w.draftKind == .formula && w.draftText == "=B1*2", "formula editor")
+w.draftText = "=SUM(B2:B3)"
+w.applyDraft()
+ready()
+expect(read("C1") == "200", "edited formula")
+w.changeSheet(.sort(first: 2, last: 3, column: 2, ascending: true))
+w.changeSheet(.rows(3,1))
+expect(w.save(), "save")
+expect(try book("C1").formula == "SUM(B2:B4)", "save changed references")
+w.undo()
+expect(w.isDirty && read("B3") == "120", "undo after save")
+w.undo()
+expect(read("B2") == "120", "undo sort")
+w.undo()
+expect(w.draftText == "=B1*2", "undo formula")
+expect(w.save(), "save restored")
+expect(try book("C1").formula == "B1*2", "undo persisted")
+w.undo(true)
+ready()
+expect(read("C1") == "200", "redo after save")
+w.undo(true)
+w.undo(true)
+expect(w.save(), "save again")
+expect(try book("C1").text == "200", "recalculated results saved")
+w.selectCell(cell("B2"))
+w.draftText = "13"
+w.applyDraft()
+w.undo()
+expect(!w.isDirty && read("B2") == "80", "undo pending calculation")
+w.draftText = "23"
+w.applyDraft()
+expect(!w.canRedo, "branch clears redo")
+w.closeFileWithoutPrompt()
+print("Excel history OK")
+
+func waitFor(_ condition: () -> Bool) {
+    let limit = Date().addingTimeInterval(15)
+    while !condition() && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.03)) }
+    expect(condition(), "timed out waiting for live editing")
+}
+func js(_ script: String, _ args: [String: Any] = [:]) -> String {
+    var value: String?
+    let view = w.wordCanvas?.view ?? w.slideCanvas!.view
+    view.callAsyncJavaScript(script, arguments: args, in: nil, in: .defaultClient) { result in
+        switch result {
+        case .success(let data): value = data as? String ?? ""
+        case .failure(let error): print(error); exit(1)
+        }
+    }
+    waitFor { value != nil }
+    return value!
+}
+func pause(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+let win = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 920,height: 740), styleMask: [.titled], backing: .buffered, defer: false)
+func openPaper(_ url: URL) {
+    w.open(url)
+    guard let canvas = w.wordCanvas else { print("missing Word canvas"); exit(1) }
+    win.contentView = canvas.view
+    waitFor { w.wordPageCount > 0 || w.wordCanvas == nil }
+    expect(w.wordCanvas != nil, "live pages did not load")
+}
+openPaper(docx)
+expect(w.wordPageCount == 2, "preserve manual page break")
+let paper = js("""
+    const pages = [...document.querySelectorAll("section.docx")];
+    return JSON.stringify([pages.length,document.images.length,
+        [...document.querySelectorAll("p[data-ld]")].map(p=>[p.dataset.ld,p.textContent]),
+        document.querySelector("footer")?.textContent]);
+""")
+expect(paper.hasPrefix("[2,1,"), "image retained on original page")
+expect(paper.contains("Table cell") && paper.contains("Project Alpha"), "editable paragraph identity")
+func typeText(_ i: Int, _ start: Int, _ end: Int, _ replacement: String) {
+    let result = js("""
+        wordPage.place({i,start,end});
+        const ok = value === "\\n"
+            ? !document.activeElement.dispatchEvent(new InputEvent("beforeinput",{inputType:"insertParagraph",bubbles:true,cancelable:true}))
+            : document.execCommand("insertText",false,value);
+        return JSON.stringify([ok,wordPage.selection(),document.activeElement.textContent.slice(0,50)]);
+    """, ["i":i,"start":start,"end":end,"value":replacement])
+    expect(result.hasPrefix("[true,"), "input delivered")
+}
+typeText(1, 3, 5, "编辑🌱")
+waitFor { w.isDirty }
+typeText(2, 9, 13, "新项目")
+typeText(4, 0, 10, "单元格")
+typeText(3, 0, 11, "混合样式")
+expect(w.save(), "save directly from live page")
+let reopened = try WordDocument(docx)
+let saved = reopened.cursorPage().text.string
+expect(!reopened.documentXML.contains("__ld_"), "no layout markers saved")
+expect(saved.contains("第一页编辑🌱") && saved.contains("Project A新项目") && saved.contains("单元格") && saved.contains("混合样式"), "edited DOCX text persisted")
+expect(!reopened.selections(matching: "Project A新项目", allowMixedStyles: false).isEmpty,"bold retained")
+w.undo()
+pause(0.6)
+expect(js("return document.querySelector('p[data-ld=\"3\"]').textContent") == "Mixed Color", "undo on page")
+w.undo(true)
+pause(0.6)
+expect(!w.isDirty && js("return document.querySelector('p[data-ld=\"3\"]').textContent") == "混合样式", "redo on page")
+w.findText = "单元格"
+w.find()
+waitFor { w.findCount == 1 }
+w.closeFind()
+w.setZoom(140)
+expect(w.wordCanvas!.view.pageZoom > 1, "page magnification")
+w.setZoom(100)
+typeText(1, 7, 7, "\n")
+pause(0.85)
+expect(w.save(), "save after paragraph break")
+expect(try WordDocument(docx).cursorPage().text.string.contains("第一页编辑🌱\n\nProject"), "new paragraph")
+_ = js("wordPage.place({i:1,start:0,end:3}); return JSON.stringify(wordPage.selection())")
+waitFor { w.hasPDFSelection }
+w.editWordSelection(.bold)
+pause(0.65)
+expect(w.save(), "save bold")
+let updated = try WordDocument(docx)
+expect(updated.documentXML.contains("<w:b") && updated.cursorPage().text.string.contains("第一页"), "format saved")
+expect(js("return getComputedStyle(document.querySelector('p[data-ld=\\\"1\\\"] span')).fontWeight") == "700", "bold on page")
+w.toggleWordNavigation()
+waitFor { w.preview != nil && !w.previewBusy }
+expect(w.preview?.pageCount == w.wordPageCount && w.canExportWordPDF, "PDF pages and export")
+w.closeFileWithoutPrompt()
+openPaper(dir.appendingPathComponent("长文.docx"))
+let pagesBefore = w.wordPageCount
+typeText(2,0,0,String(repeating:"中文分页实测 ",count:750))
+waitFor { w.wordPageCount > pagesBefore }
+expect(js("return JSON.stringify(wordPage.selection())").contains("\"end\":5250"), "caret after pagination")
+expect(w.save(), "long page save")
+let pagesAfter = w.wordPageCount
+w.closeFileWithoutPrompt()
+openPaper(dir.appendingPathComponent("长文.docx"))
+expect(w.wordPageCount == pagesAfter, "pagination preserved after reopen")
+w.closeFileWithoutPrompt()
+print("Word live page editing, formatting, search and history OK")
+let pptx = dir.appendingPathComponent("样例.pptx")
+let liveDeck = dir.appendingPathComponent("画布编辑.pptx")
+try FileManager.default.copyItem(at: pptx, to: liveDeck)
+w.open(liveDeck)
+guard let canvas = w.slideCanvas else { throw OfficeError("missing slide editor") }
+win.contentView = canvas.view
+waitFor { !w.previewBusy }
+expect(w.slideCanvas != nil, "live slide failed to render")
+func slideMouse(_ selector: String, dx: CGFloat = 0, dy: CGFloat = 0) throws {
+    let view = canvas.view
+    let point = js("""
+        const rect = document.querySelector(selector).getBoundingClientRect();
+        const x = selector === "p[data-edit]" ? rect.left+1 : rect.left+rect.width/2;
+        return JSON.stringify([x,rect.top+rect.height/2]);
+    """, ["selector": selector])
+    let coords = try JSONDecoder().decode([CGFloat].self, from: Data(point.utf8))
+    let start = view.convert(CGPoint(x: coords[0], y: coords[1]), to: nil)
+    win.makeFirstResponder(view)
+    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+        if kind == .leftMouseDragged && dx == 0 && dy == 0 { continue }
+        let p = kind == .leftMouseDown ? start : CGPoint(x: start.x+dx, y: start.y-dy)
+        let event = NSEvent.mouseEvent(with: kind, location: p, modifierFlags: [],
+                                       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                                       context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        switch kind {
+        case .leftMouseDown: view.mouseDown(with: event)
+        case .leftMouseDragged: view.mouseDragged(with: event)
+        default: view.mouseUp(with: event)
+        }
+        pause(0.09)
+    }
+}
+try slideMouse("p[data-edit]")
+if let client = canvas.view as? NSTextInputClient {
+    let insertion = NSRange(location: NSNotFound, length: 0)
+    client.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: insertion)
+    pause(0.1)
+    client.insertText("中", replacementRange: insertion)
+}
+waitFor { w.isDirty }
+expect(w.slide!.runs[0].text.contains("中") && w.slide!.runs[1].text == " · 保留格式", "inline IME and adjacent run")
+try slideMouse("#border .grip", dx: 20, dy: 15)
+try slideMouse("#border [data-edge=e]", dx: -57)
+let textFrame = w.slide!.pageObjects[0].frame!
+expect(textFrame[0] > 700000 && textFrame[1] > 1000000 && textFrame[2] < 7500000 && textFrame[3] == 1000000,
+       "move and resize box")
+w.setZoom(125)
+pause(0.15)
+try slideMouse("image", dx: 54, dy: 41)
+let moved = w.slide!.pageObjects[1].frame!
+expect(abs(moved[0] - 1248640) < 100 && abs(moved[1] - 2816560) < 100, "zoom-independent EMU positions")
+try slideMouse("#border [data-edge=se]", dx: 27, dy: 27)
+let resized = w.slide!.pageObjects[1].frame!
+expect(resized[2] > moved[2] && resized[2] == resized[3], "image aspect ratio")
+expect(w.save(), "save canvas")
+let roundtrip = try Presentation(liveDeck)
+let firstSlide = try roundtrip.slide(0)
+expect(firstSlide.pageObjects.map(\.frame) == [textFrame,resized], "saved frames")
+expect(firstSlide.runs[0].text.contains("中") && firstSlide.document.xmlString.contains("4000"), "text and font persisted")
+let secondSlide = try roundtrip.slide(1)
+expect(secondSlide.pageObjects[1].frame == [700000,2400000,1500000,1500000], "shared picture position isolated")
+expect(try roundtrip.imageData(slide: 0, picture: 0) == roundtrip.imageData(slide: 1, picture: 0), "original media unchanged")
+w.undo()
+waitFor { !w.previewBusy }
+expect(w.slide!.pageObjects[1].frame == moved, "one undo per drag")
+w.undo(true)
+waitFor { !w.previewBusy }
+expect(w.slide!.pageObjects[1].frame == resized && !w.isDirty, "redo after save")
+w.closeFileWithoutPrompt()
+win.contentView = nil
+print("PowerPoint inline text, coordinates, zoom, resize, save and history OK")
+w.open(pptx)
+let oldText = w.draftText
+w.draftText = "演示稿编辑"
+w.applyDraft()
+w.moveSlide(1)
+expect(w.index == 1 && w.save(), "slide move")
+w.undo()
+w.undo()
+expect(w.draftText == oldText && w.index == 0, "slide undo")
+w.undo(true)
+expect(w.draftText == "演示稿编辑", "slide redo")
+w.closeFileWithoutPrompt()
+print("PowerPoint history OK")
+
+let pdfURL = dir.appendingPathComponent("批注样例.pdf")
+w.open(pdfURL)
+let pdfView = DocumentPDFView()
+pdfView.document = w.readablePDF
+w.pdfView = pdfView
+pdfView.setCurrentSelection(w.readablePDF!.findString("Local", withOptions: []).first!, animate: false)
+w.highlight()
+expect(w.save(), "save highlight")
+let annotated = w.readablePDF!.page(at: 0)!.annotations.count
+w.undo()
+expect(w.readablePDF!.page(at: 0)!.annotations.count < annotated && w.isDirty, "undo PDF")
+w.undo(true)
+expect(w.readablePDF!.page(at: 0)!.annotations.count == annotated && !w.isDirty, "redo PDF")
+w.closeFileWithoutPrompt()
+print("PDF history OK")
