@@ -201,3 +201,27 @@ def pdf(path, text):
 
 pdf(root / "批注样例.pdf", "Local PDF review")
 pdf(root / "附页.pdf", "Merged page")
+
+# A real table definition, deliberately stale caches, and mixed formula types.
+with ZipFile(root / "样例.xlsx") as template:
+    styles = template.read("xl/styles.xml")
+    main = template.read("xl/workbook.xml").decode().replace('费用', '数据').replace('另一页', '汇总')
+office("扩展公式.xlsx", "xl/workbook.xml", {
+    "xl/workbook.xml": main,
+    "xl/styles.xml": styles,
+    "xl/_rels/workbook.xml.rels": relations(("rId1","worksheet","worksheets/sheet1.xml"),
+                                           ("rId2","worksheet","worksheets/sheet2.xml"),
+                                           ("rId3","styles","styles.xml")),
+    "xl/worksheets/_rels/sheet1.xml.rels": relations(("rId1","table","../tables/table1.xml")),
+    "xl/tables/table1.xml": f'''<table xmlns="{sheet}" id="1" name="报价表" displayName="报价表" ref="A1:C3" totalsRowShown="0">
+<autoFilter ref="A1:C3"/><tableColumns count="3"><tableColumn id="1" name="数量"/><tableColumn id="2" name="单价"/><tableColumn id="3" name="金额"/></tableColumns></table>''',
+    "xl/worksheets/sheet1.xml": f'''<worksheet xmlns="{sheet}" xmlns:r="{rel}"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>数量</t></is></c><c r="B1" t="inlineStr"><is><t>单价</t></is></c><c r="C1" t="inlineStr"><is><t>金额</t></is></c>
+<c r="E1"><f>IFERROR(UNKNOWN_FN(1),0)</f><v>777</v></c><c r="F1"><f>SUM(E1:E3)</f><v>888</v></c></row>
+<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>100</v></c><c r="C2"><f>[@数量]*[@单价]</f><v>0</v></c></row>
+<row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>200</v></c><c r="C3"><f>报价表[[#This Row],[数量]]*报价表[[#This Row],[单价]]</f><v>0</v></c></row>
+</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>''',
+    "xl/worksheets/sheet2.xml": f'''<worksheet xmlns="{sheet}"><sheetData><row r="1"><c r="A1"><f>数据!F1+1</f><v>889</v></c></row></sheetData></worksheet>'''
+}, {"xl/workbook.xml":"spreadsheetml.sheet.main","xl/styles.xml":"spreadsheetml.styles",
+    "xl/worksheets/sheet1.xml":"spreadsheetml.worksheet","xl/worksheets/sheet2.xml":"spreadsheetml.worksheet",
+    "xl/tables/table1.xml":"spreadsheetml.table"})

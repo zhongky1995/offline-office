@@ -153,7 +153,7 @@ struct SheetGrid: NSViewRepresentable {
         table.delegate = context.coordinator
         table.handler = context.coordinator
         table.setAccessibilityLabel("工作表网格")
-        table.toolTip = "双击编辑，拖选区域。拖右下角小方块延伸序列或公式，按住 ⌥ 拖动可重复原内容。"
+        table.toolTip = "选中后直接输入可覆盖原内容，双击修改原内容。拖右下角小方块延伸序列或公式，按住 ⌥ 拖动可重复原内容。"
         scroll.documentView = table
         table.watchViewport(scroll.contentView)
         scroll.hasHorizontalScroller = true
@@ -584,7 +584,23 @@ struct SheetGrid: NSViewRepresentable {
             case 124: handler?.move(rows: 0, columns: 1)
             case 125: handler?.move(rows: 1, columns: 0)
             case 126: handler?.move(rows: -1, columns: 0)
-            default: super.keyDown(with: event)
+            default:
+                // Let the field editor handle the *first* keystroke, too. This preserves
+                // the input method's marked text, dead keys and keyboard layout.
+                guard event.modifierFlags.intersection([.command, .control]).isEmpty,
+                      let chars = event.charactersIgnoringModifiers, !chars.isEmpty,
+                      chars.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0)
+                          && !(0xF700...0xF8FF).contains($0.value) }),
+                      let workspace, workspace.canEdit, workspace.showingGrid,
+                      let (row, column) = handler?.activePosition else {
+                    super.keyDown(with: event)
+                    return
+                }
+                workspace.selectCell(workspace.address)
+                beginEditing(row: row, column: column)
+                if let editor = editorField?.currentEditor() as? NSTextView {
+                    editor.keyDown(with: event)
+                }
             }
         }
     }

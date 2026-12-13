@@ -1,6 +1,47 @@
 import Foundation
 
 enum FormulaEdit {
+    // Encode future functions only on edits. Never rewrite a formula loaded
+    // from disk just to refresh its cache. Skip strings and table columns.
+    private static let future = Set("""
+        FILTER SORT UNIQUE SORTBY SEQUENCE VSTACK HSTACK TAKE DROP CHOOSECOLS CHOOSEROWS
+        TOCOL TOROW LET TEXTSPLIT REGEXTEST REGEXEXTRACT REGEXREPLACE
+        WORKDAY.INTL NETWORKDAYS.INTL AGGREGATE FORMULATEXT SHEET SHEETS
+        CEILING.PRECISE FLOOR.PRECISE MODE.SNGL PERCENTILE.INC PERCENTILE.EXC QUARTILE.INC QUARTILE.EXC
+        CONCAT IFS IFNA MAXIFS MINIFS TEXTJOIN XLOOKUP XMATCH SWITCH
+        RANK.EQ RANK.AVG STDEV.S STDEV.P VAR.S VAR.P CEILING.MATH FLOOR.MATH
+        ISFORMULA ISOWEEKNUM DAYS UNICHAR UNICODE TEXTBEFORE TEXTAFTER NUMBERVALUE
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+    private static let formulaTokens = try! NSRegularExpression(pattern:
+        #""(?:[^"]|"")*"|(?:[\p{L}\p{N}_.]+)?\[(?:[^\[\]]|\[[^\]]*\])*\]|(?<![\p{L}\p{N}_.])(?:_xlfn\.ANCHORARRAY\(((?:(?:'(?:[^']|'')+'|[\p{L}\p{N}_.]+)!)?\$?[a-z]{1,3}\$?\d+)\)|((?:(?:'(?:[^']|'')+'|[\p{L}\p{N}_.]+)!)?\$?[a-z]{1,3}\$?\d+)#|([a-z_][a-z0-9_.]*)(?=\s*\()|_xlpm\.([\p{L}\p{N}_.]+))|'(?:[^']|'')*'"#, options: [.caseInsensitive])
+
+    static func expression(_ text: String, storing: Bool) -> String {
+        if !storing && !text.contains("_") { return text }
+        let source = text as NSString
+        let result = NSMutableString(string: text)
+        let matches = formulaTokens.matches(in: text, range: NSRange(location: 0, length: source.length))
+        for match in matches.reversed() {
+            func group(_ i: Int) -> String? {
+                let r = match.range(at: i)
+                return r.location == NSNotFound ? nil : source.substring(with: r)
+            }
+            let replacement: String
+            if storing, let ref = group(2) { replacement = "_xlfn.ANCHORARRAY(\(ref))" }
+            else if !storing, let ref = group(1) { replacement = ref + "#" }
+            else if !storing, let variable = group(4) { replacement = variable }
+            else if let name = group(3)?.uppercased() {
+                if storing && future.contains(name) {
+                    replacement = (name == "FILTER" || name == "SORT" ? "_xlfn._xlws." : "_xlfn.") + name
+                } else if !storing && name.hasPrefix("_XLFN."), let bare = name.split(separator: ".").dropFirst().first {
+                    let prefix = bare == "_XLWS" ? "_XLFN._XLWS." : "_XLFN."
+                    replacement = String(name.dropFirst(prefix.count))
+                } else { continue }
+            } else { continue }
+            result.replaceCharacters(in: match.range, with: replacement)
+        }
+        return result as String
+    }
+
     static func validate(_ input: String) throws {
         guard input.first == "=", input.utf16.count <= 8193 else {
             throw OfficeError("请输入以 = 开头的公式，例如 =SUM(B2:B10)。")
@@ -9,17 +50,21 @@ enum FormulaEdit {
         let invalid = OfficeError("请检查公式的引号、括号和运算符。")
         guard let end = expression.last, !"+-*/^&=<>:,(".contains(end) else { throw invalid }
         var quote: Character?
-        var depth = 0
+        var depth = 0, brackets = 0
         for ch in expression {
-            if let q = quote {
+            if brackets > 0 {
+                if ch == "[" { brackets += 1 }
+                if ch == "]" { brackets -= 1 }
+            } else if let q = quote {
                 if ch == q { quote = nil }
             } else if ch == "\"" || ch == "'" { quote = ch }
             else if ch == "(" { depth += 1 }
             else if ch == ")" { depth -= 1 }
-            else if "[]|{}".contains(ch) { throw OfficeError("仅支持本工作簿内的普通公式。") }
+            else if ch == "[" { brackets += 1 }
+            else if "]|{}".contains(ch) { throw OfficeError("仅支持本工作簿内的普通公式。") }
             if depth < 0 { throw invalid }
         }
-        if depth != 0 || quote != nil { throw invalid }
+        if depth != 0 || brackets != 0 || quote != nil { throw invalid }
     }
 }
 
@@ -49,7 +94,7 @@ enum SheetChange {
     }
 
     private static let references = try! NSRegularExpression(pattern:
-        #""(?:[^"]|"")*"|(?<![\p{L}\p{N}_.])(?:('(?:[^']|'')+'|[\p{L}\p{N}_.]+)!)?(\$?[a-zA-Z]{1,3}\$?[1-9]\d*|\$?[A-Za-z]{1,3}(?=:)|\$?\d+(?=:))(?::(\$?[A-Za-z]{1,3}\$?[1-9]\d*|\$?[A-Za-z]{1,3}|\$?\d+))?(?![\p{L}\p{N}_.!(])"#)
+        #""(?:[^"]|"")*"|(?:[\p{L}\p{N}_.]+)?\[(?:[^\[\]]|\[[^\]]*\])*\]|(?<![\p{L}\p{N}_.])(?:('(?:[^']|'')+'|[\p{L}\p{N}_.]+)!)?(\$?[a-zA-Z]{1,3}\$?[1-9]\d*|\$?[A-Za-z]{1,3}(?=:)|\$?\d+(?=:))(?::(\$?[A-Za-z]{1,3}\$?[1-9]\d*|\$?[A-Za-z]{1,3}|\$?\d+))?(?![\p{L}\p{N}_.!(])"#)
 
     func translate(_ value: String, local: Bool, target: String, offset: Int = 0) throws -> String {
         try Self.translate(value, change: self, rowAxis: rowAxis, local: local, target: target, offset: offset)
@@ -66,7 +111,7 @@ enum SheetChange {
         let matches = Self.references.matches(in: value, range: NSRange(location: 0, length: source.length))
         let result = NSMutableString(string: value)
         let unsafe = OfficeError("无法安全调整引用「\(value.prefix(70))」。请先修改该公式或名称。")
-        if value.contains("[") || value.range(of: #":[^,()+*/\s!:]+!"#, options: .regularExpression) != nil {
+        if (change != nil && value.contains("[")) || value.range(of: #":[^,()+*/\s!:]+!"#, options: .regularExpression) != nil {
             throw unsafe
         }
         for match in matches.reversed() where match.range(at: 2).location != NSNotFound {

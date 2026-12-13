@@ -31,6 +31,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var slideImages: [Int: NSImage] = [:]
     @Published var showSort = false
     @Published var showSheetFilter = false
+    @Published var showingIssues = false
     @Published private(set) var filterOptions: Worksheet.FilterOptions?
     @Published var filterSelection: Set<String> = []
     @Published var filterQuery = ""
@@ -69,6 +70,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var hasPDFSelection = false
     @Published private(set) var message = ""
     @Published private(set) var calculationMessage = ""
+    @Published private(set) var formulaIssues: [FormulaIssue] = []
     @Published var showPDFNotes = false
     weak var pdfView: DocumentPDFView?
     private var word: WordDocument?
@@ -89,6 +91,7 @@ final class Workspace: ObservableObject {
     private let previewQueue = DispatchQueue(label: "local.offline-office.preview", qos: .userInitiated)
     private let spreadsheetCalculator = SpreadsheetCalculator()
     private var spreadsheetCalculation: SpreadsheetCalculation?
+    private weak var manualCalculation: SpreadsheetCalculation?
 
     private struct HistoryItem {
         let id: UUID
@@ -97,6 +100,7 @@ final class Workspace: ObservableObject {
         let address: CellAddress
         let run: Int?
         let caret: Int
+        let issues: [FormulaIssue]
         let pending: Bool
         var cost: Int { parts.values.reduce(0) { $0 + $1.count } }
     }
@@ -133,7 +137,7 @@ final class Workspace: ObservableObject {
 
     private func capture() -> HistoryItem {
         HistoryItem(id: stateID, parts: currentParts(), index: index, address: address, run: selectedRun,
-                    caret: caret, pending: spreadsheetCalculation != nil)
+                    caret: caret, issues: formulaIssues, pending: spreadsheetCalculation != nil)
     }
 
     private func trimHistory() {
@@ -186,6 +190,7 @@ final class Workspace: ObservableObject {
                 spreadsheetCalculation?.cancel()
                 spreadsheetCalculation = nil
                 calculationMessage = ""
+                formulaIssues = item.issues
                 editor = .workbook(next)
                 sheet = grid
                 index = item.index
@@ -424,6 +429,8 @@ final class Workspace: ObservableObject {
         spreadsheetCalculation?.cancel()
         spreadsheetCalculation = nil
         calculationMessage = ""
+        formulaIssues = []
+        showingIssues = false
         previewID = UUID()
         previewWork?.cancel()
         layout?.cancel()
@@ -823,6 +830,7 @@ final class Workspace: ObservableObject {
                 inspectCell(CellAddress(row: options.range.first.row, column: options.column))
             }
             markChanged("已更新筛选，按 ⌘S 保存", before: before)
+            recalculate(workbook)
         } catch { show(error, title: "无法应用筛选") }
     }
 
@@ -836,6 +844,7 @@ final class Workspace: ObservableObject {
             selectionEnd = nil
             showSheetFilter = false
             markChanged("已清除筛选，按 ⌘S 保存", before: before)
+            recalculate(workbook)
         } catch { show(error, title: "无法清除筛选") }
     }
 
@@ -1019,8 +1028,14 @@ final class Workspace: ObservableObject {
     private func acceptFormulas(in next: Workbook, at addresses: [CellAddress]) throws {
         let request = spreadsheetCalculator.start(next.package.snapshot(updating: next.previewParts)) { _ in }
         request.waitUntilFinished()
-        guard let result = try request.result?.get(), let values = result[next.sheets[index].path]?.values,
-              addresses.allSatisfy({ values[$0] != nil }) else {
+        guard let result = try request.result?.get(), let update = result[next.sheets[index].path] else {
+            throw OfficeError("未取得公式计算结果。")
+        }
+        let edited = Set(addresses)
+        if let issue = update.issues.first(where: { $0.keep && edited.contains($0.address) }) {
+            throw OfficeError(issue.id + " · " + issue.reason)
+        }
+        guard addresses.allSatisfy({ update.values[$0] != nil }) else {
             throw OfficeError("无法计算该公式，请检查引用和函数。")
         }
         try next.applyCalculation(result)
@@ -1029,7 +1044,53 @@ final class Workspace: ObservableObject {
         spreadsheetCalculation = nil
         sheet = grid
         editor = .workbook(next)
-        calculationMessage = "公式已离线重算"
+        reportCalculation(result, book: next)
+    }
+
+    private func reportCalculation(_ result: SpreadsheetCalculation.Updates, book: Workbook, manual: Bool = false) {
+        formulaIssues = book.allSheets.flatMap { sheet in
+            (result[sheet.path]?.issues ?? []).sorted { ($0.row, $0.column) < ($1.row, $1.column) }
+        }
+        if result.isEmpty { calculationMessage = manual ? "工作簿没有公式" : "" }
+        else { calculationMessage = formulaIssues.isEmpty ? "公式已离线重算" : "其余公式已重算" }
+    }
+
+    var selectedFormulaIssue: FormulaIssue? {
+        guard case .workbook(let book) = editor, book.sheets.indices.contains(index) else { return nil }
+        let name = book.sheets[index].name
+        return formulaIssues.first { $0.sheet == name && $0.address == address }
+    }
+
+    func selectFormulaIssue(_ issue: FormulaIssue) {
+        guard case .workbook(let book) = editor else { return }
+        guard let target = book.sheets.firstIndex(where: { $0.name == issue.sheet }) else {
+            message = "\(issue.id) 位于隐藏的工作表中。"
+            return
+        }
+        if showSheetLayout { toggleSheetLayout() }
+        selectSheet(target)
+        guard index == target else { return }
+        if sheet?.isHidden(issue.row) == true || sheet?.isColumnHidden(issue.column) == true {
+            message = "\(issue.id) 所在的行或列已隐藏，请先检查筛选或隐藏设置。"
+            return
+        }
+        selectCell(issue.address)
+        if address == issue.address { sheetScrollRequest += 1 }
+    }
+
+    var canRefreshFormulas: Bool {
+        guard case .workbook(let book) = editor else { return false }
+        return !book.package.signed && spreadsheetCalculation == nil
+    }
+
+    func refreshFormulas() {
+        guard canRefreshFormulas else { return }
+        do {
+            try commit()
+            guard case .workbook(let book) = editor, spreadsheetCalculation == nil else { return }
+            recalculate(book)
+            manualCalculation = spreadsheetCalculation
+        } catch { cursorWarning(error) }
     }
 
     private func recalculate(_ workbook: Workbook) {
@@ -1047,14 +1108,18 @@ final class Workspace: ObservableObject {
         defer { if showSheetLayout { previewSheet(workbook) } }
         do {
             let result = try request.result?.get() ?? [:]
-            try workbook.applyCalculation(result)
-            calculationMessage = result.isEmpty ? "" : "公式已离线重算"
+            let manual = request === manualCalculation
+            let before = manual ? capture() : nil
+            let changed = try workbook.applyCalculation(result)
+            if manual && changed { markChanged("公式结果已更新，按 ⌘S 保存", before: before) }
+            reportCalculation(result, book: workbook, manual: manual)
             if !result.isEmpty {
                 if !hasDraft, let sheet { cellValue = sheet.value(address) }
                 revision += 1
                 if lastQuery != nil { resetFind() }
             }
         } catch {
+            formulaIssues = []
             calculationMessage = "公式未更新 · \(error.localizedDescription)"
         }
     }
@@ -1063,14 +1128,14 @@ final class Workspace: ObservableObject {
     func save() -> Bool {
         do {
             try commit()
+            // Manual calculation can change cached results even without an edit.
+            if case .workbook(let workbook) = editor, let request = spreadsheetCalculation {
+                request.waitUntilFinished()
+                completeCalculation(request, workbook: workbook)
+            }
             guard fileChanged else { return true }
             switch editor {
             case .workbook(let workbook):
-                if let request = spreadsheetCalculation {
-                    // Save must include the results of the most recently committed input.
-                    request.waitUntilFinished()
-                    completeCalculation(request, workbook: workbook)
-                }
                 try preserveHistory()
                 try workbook.save()
                 if showSheetLayout && preview == nil { previewSheet(workbook) }

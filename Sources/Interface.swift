@@ -306,6 +306,40 @@ struct WorkspaceView: View {
             } else {
                 Label("本地文件", systemImage: "internaldrive").foregroundStyle(.secondary)
             }
+            if workspace.showingGrid {
+                Button { workspace.refreshFormulas() } label: {
+                    Label("重算公式", systemImage: "arrow.clockwise")
+                }
+                .disabled(!workspace.canRefreshFormulas)
+                .help("离线重算整个工作簿，按 ⌘S 保存更新的结果")
+            }
+            if workspace.showingGrid && !workspace.formulaIssues.isEmpty {
+                Button { workspace.showingIssues = true } label: {
+                    Label("\(workspace.formulaIssues.count) 处待核查", systemImage: "exclamationmark.triangle")
+                }
+                .layoutPriority(1)
+                .popover(isPresented: $workspace.showingIssues) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("公式检查").font(.headline)
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(workspace.formulaIssues) { issue in
+                                    Button {
+                                        workspace.showingIssues = false
+                                        workspace.selectFormulaIssue(issue)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(issue.id).fontWeight(.semibold).foregroundStyle(Color.accentColor)
+                                            Text(issue.detail).fixedSize(horizontal: false, vertical: true)
+                                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                    }.buttonStyle(.plain)
+                                    Divider()
+                                }
+                            }
+                        }
+                    }.padding().frame(width: 360, height: 310).font(.body).lineLimit(nil)
+                }
+            }
             if !workspace.calculationMessage.isEmpty {
                 Divider().frame(height: 13)
                 Text(workspace.calculationMessage)
@@ -436,7 +470,7 @@ private struct WorkbookView: View {
                 } else {
                     SheetGrid(workspace: workspace)
                     if workspace.sheet?.canResize == true {
-                        Text("双击编辑 · 拖右下角方块延伸数字、日期或公式 · ⌥ 拖动重复原值 · Delete 清空")
+                        Text("选中后输入覆盖 · 双击修改 · Esc 取消 · 拖右下角填充 · ⌥ 拖动重复原值")
                             .font(.caption).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 13).padding(.vertical, 5)
@@ -611,6 +645,10 @@ private struct CellInspector: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("单元格 \(workspace.address.label)").font(.system(size: 19, weight: .semibold))
+            if let issue = workspace.selectedFormulaIssue {
+                Label(issue.detail, systemImage: "exclamationmark.triangle")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
             Button { workspace.pasteCells() } label: { Label("批量粘贴到这里", systemImage: "clipboard") }
                 .disabled(workspace.sheet?.hasActiveFilter == true)
                 .help("把当前单元格作为左上角。也可在网格里按 ⌘V。")

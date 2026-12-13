@@ -20,6 +20,48 @@ func ready() {
     while w.calculationMessage.contains("正在") && Date() < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
     expect(!w.calculationMessage.contains("未更新"), "offline recalculation")
 }
+func testExplicitCalculation() throws {
+    let sample = dir.appendingPathComponent("stale.xlsx")
+    try FileManager.default.copyItem(at: excel, to: sample)
+    let stale = try Workbook(sample)
+    try stale.edit(cell("B1"), sheet: 0, text: "41", kind: .number)
+    try stale.save()
+    w.open(sample)
+    expect(read("C1") == "24" && !w.isDirty, "open prior cache")
+    w.refreshFormulas()
+    expect(w.save(), "save pending manual calculation")
+    let saved = try Workbook(sample).worksheet(0)
+    expect(saved.display(cell("C1")) == "82" && saved.value(cell("C1")).formula == "B1*2", "manual cache persisted")
+    w.undo()
+    expect(read("C1") == "24" && w.isDirty, "undo refresh")
+    w.undo(true)
+    w.refreshFormulas()
+    ready()
+    expect(read("C1") == "82" && !w.isDirty, "identical cache stays clean")
+    w.closeFileWithoutPrompt()
+    print("Excel explicit recalculation OK")
+}
+try testExplicitCalculation()
+
+func testCalculationReport() throws {
+    w.open(dir.appendingPathComponent("扩展公式.xlsx"))
+    w.refreshFormulas()
+    ready()
+    expect(w.formulaIssues.count == 3 && read("E1") == "777", "unavailable formula preserves caches")
+    w.selectFormulaIssue(w.formulaIssues.first { $0.sheet == "汇总" }!)
+    expect(w.index == 1 && w.address.label == "A1" && w.selectedFormulaIssue?.keep == true, "jump to dependency")
+    w.selectCell(cell("B1"))
+    w.draftText = "=SUM(报价表[金额])"
+    w.draftKind = .formula
+    w.applyDraft()
+    ready()
+    expect(read("B1") == "500" && w.formulaIssues.count == 3, "independent edit")
+    w.closeFileWithoutPrompt()
+    expect(w.formulaIssues.isEmpty, "report reset")
+    print("Excel formula report navigation and isolated edits OK")
+}
+try testCalculationReport()
+
 func testGrid() throws {
     let sample = dir.appendingPathComponent("grid.xlsx")
     try FileManager.default.copyItem(at: excel, to: sample)
@@ -59,6 +101,37 @@ func testGrid() throws {
         expect(w.draftText == value, "live typing")
         return text
     }
+    func startTyping(_ col: Int, _ row: Int, _ char: String, _ key: UInt16) -> NSTextView {
+        mouse(.leftMouseDown, col, row)
+        mouse(.leftMouseUp, col, row)
+        expect(win.firstResponder === table, "click selects without editing")
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber, context: nil, characters: char, charactersIgnoringModifiers: char, isARepeat: false, keyCode: key)!
+        table.keyDown(with: event)
+        pause()
+        guard let input = win.firstResponder as? NSTextView, input.isFieldEditor else { fatalError("type to replace") }
+        expect(w.draftText == char && input.string == char, "first key replaces original value")
+        return input
+    }
+    let replaced = startTyping(2, 1, "7", 26)
+    replaced.insertText("8", replacementRange: replaced.selectedRange())
+    replaced.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+    pause()
+    expect(read("B2") == "78" && w.address.label == "B3", "number overwrite and enter")
+    w.undo()
+    pause()
+    expect(read("B2") == "120", "undo typed replacement")
+    let cancelled = startTyping(3, 0, "9", 25)
+    cancelled.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+    pause()
+    expect(!w.hasDraft && w.sheet!.value(cell("C1")).formula == "B1*2", "escape preserves formula")
+    let equals = startTyping(3, 0, "=", 24)
+    equals.insertText("ROWS(A1:A3)", replacementRange: equals.selectedRange())
+    equals.doCommand(by: #selector(NSResponder.insertTab(_:)))
+    pause()
+    expect(read("C1") == "3" && w.address.label == "D1", "type formula and tab")
+    w.undo()
+    pause()
+    expect(w.sheet!.value(cell("C1")).formula == "B1*2", "undo typed formula")
     let a = edit(2, 1, "145")
     a.doCommand(by: #selector(NSResponder.insertNewline(_:)))
     pause()

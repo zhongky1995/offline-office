@@ -7,12 +7,14 @@
 <p align="center">在 Mac 上离线处理 Word、Excel、PowerPoint 和 PDF。改完按 <kbd>⌘</kbd> <kbd>S</kbd>，保存回原文件。</p>
 
 <p align="center">
-  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.5.5/coffice-0.5.5-macOS-universal.dmg"><strong>下载 coffice 0.5.5 通用版 DMG</strong></a>
-  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.5.5">发布说明与校验值</a>
+  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.5.7/coffice-0.5.7-macOS-universal.dmg"><strong>下载 coffice 0.5.7 通用版 DMG（5.1 MB）</strong></a>
+  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.5.7">发布说明与校验值</a>
   · <a href="https://github.com/zhongky1995/offline-office/issues">反馈问题</a>
 </p>
 
 <p align="center">macOS 13+ · Apple 芯片和 Intel · 无需账号 · 无需安装 LibreOffice</p>
+
+**0.5.7 更新**　在 Excel 中选中单元格后，直接输入即可覆盖原内容。新增筛选汇总、动态数组、表格列引用和公式错误定位。遇到无法重算的公式，仍会更新与它无关的计算结果。[查看公式示例](#excel-离线公式)
 
 ![coffice 在咖啡店月报中跨工作表搜索拿铁，右侧按工作表和单元格列出匹配结果](docs/images/search.png)
 
@@ -20,13 +22,24 @@
 
 ## 安装与升级
 
-1. 打开下载的 DMG，把 **coffice.app** 拖到 **Applications（应用程序）**。
-2. 从「应用程序」启动 coffice。按 **⌘O** 选择文件，或把文件拖进窗口。
-3. 试改一处内容，用 **⌘Z** 撤销。需要保留修改时按 **⌘S**。
+1. [下载 coffice 0.5.7 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.5.7/coffice-0.5.7-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
+2. 打开 DMG，将 **coffice.app** 拖到旁边的 **Applications（应用程序）**。升级前请先保存文件并退出旧版 coffice，Finder 询问时选择「替换」。
+3. 推出磁盘映像，从「应用程序」启动 coffice。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存到原文件。
 
-**从「本地文档」升级**　先保存文件并退出旧版。两个版本的文件名不同，拖入新版时 Finder 不会自动替换旧版。确认 coffice 可以正常打开文件后，可将「应用程序」中的旧版 `本地文档.app` 移到废纸篓。原有文档无需导入或转换。
+> **首次打开**　应用使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256，再参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
 
-> 安装包使用临时签名，尚未经过 Apple 公证。首次打开时如出现开发者验证提示，请核对发布页上的 SHA-256，再参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
+<details>
+<summary>如何核对下载文件，或从「本地文档」升级</summary>
+
+若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.5.7 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.5.7)上的 SHA-256 比对。若不一致，请勿安装。
+
+```sh
+shasum -a 256 ~/Downloads/coffice-0.5.7-macOS-universal.dmg
+```
+
+从「本地文档」升级时，Finder 不会自动替换旧文件名。确认新版工作正常后，可将「应用程序」中的 `本地文档.app` 移到废纸篓。原有文档无需导入或转换。
+
+</details>
 
 ## 能处理哪些文件
 
@@ -46,7 +59,8 @@
 | 想做什么 | 怎么操作 |
 | --- | --- |
 | 看清长文本 | 单击单元格，在右侧读完整内容。拖列标的右边缘调列宽，拖行号的下边缘调行高 |
-| 修改公式 | 双击或按回车，输入 `=SUM(D7:G7)`。回车提交并下移，Tab 向右，Esc 取消 |
+| 覆盖单元格 | 单击选中，直接输入数字、文字或以等号开头的公式。双击或按回车可编辑原内容，Esc 取消 |
+| 修改公式 | 输入 `=SUM(D7:G7)`。回车提交并下移，Tab 向右，Esc 取消 |
 | 一次修改多格 | 拖选或按住 Shift 点击终点。用 ⌘C、⌘V 复制粘贴，Delete 清空内容并保留格式 |
 | 统一格式 | 选中区域后调整字体、字号、文字色、填充色、对齐、换行、边框或数字格式 |
 | 自动填充 | 选中 `1`、`2` 后向下拖右下角绿点，得到 `3`、`4`、`5`。日期和公式也可延伸。按住 ⌥ 拖动可重复原值 |
@@ -66,9 +80,29 @@
 - 单个日期默认逐日延伸。用两个日期可指定间隔，例如从 1 月 31 日、2 月 29 日按月末延伸至 3 月 31 日、4 月 30 日。
 - 一次批量粘贴或清空最多 20,000 格。清空只作用于可见单元格。批量粘贴和填充前请清除筛选，避开隐藏行列、合并区域和保护区域。
 - 每张工作表独立保存冻结位置。冻结区太大时，对应方向会暂时允许滚动，缩小比例或放大窗口可恢复。
-- 重算支持常用公式和跨表引用。遇到不支持的函数，应用可能拒绝新公式或提示结果未更新。请先核对提示，再使用计算结果。
+- 修改后自动离线重算。若要刷新文件中已有的公式结果，点窗口底部的「重算公式」，核对后按 ⌘S 保存。
 
 </details>
+
+### Excel 离线公式
+
+| 想做什么 | 可直接输入的公式 |
+| --- | --- |
+| 汇总筛选后可见的金额 | `=SUBTOTAL(109,D2:D500)`。改用 `9` 会把手动隐藏的行也计入，两种写法都会排除被筛掉的行 |
+| 忽略错误值并取第二大金额 | `=AGGREGATE(14,6,D2:D500,2)` |
+| 去重并排序 | `=SORT(UNIQUE(A2:A100))` |
+| 提取所有已成交的记录 | `=FILTER(A2:F100,F2:F100="已成交","暂无记录")` |
+| 按列拆分文字 | `=TEXTSPLIT(A2,",")` |
+| 计算表内行金额、汇总整列 | 在已有 Excel 表内输入 `=[@数量]*[@单价]`，在表外输入 `=SUM(报价表[金额])`。表名、列名须与文件一致 |
+
+**动态数组**会从公式格向右或向下展开。若公式写在 H2，可用 `=ROWS(H2#)` 统计结果行数。修改左上角的公式即可更新整片结果。若出现 `#SPILL!`，先检查展开区域是否被占用。
+
+**怎么核对结果**　打开文件时先显示上次保存的值。点底部「重算公式」即可刷新，编辑数据或更改筛选后也会自动重算。若出现「待核查」，点开列表，再点工作表名和单元格地址可跳到对应位置。
+
+- **计算错误**　例如 `#DIV/0!` 表示除数为零。可以修正数据，或用 `IFERROR` 指定出错时的显示内容。
+- **结果未更新**　该公式或它依赖的公式暂时无法计算，显示的可能是旧值，请核对后再使用。其他独立公式继续计算。若新输入的公式无法安全计算，原单元格会保留。
+
+详细的[函数范围与限制](docs/development.md#excel-离线重算)包括工作日、财务、正则表达式和统计函数。
 
 ### Word、PowerPoint 和 PDF
 

@@ -50,33 +50,31 @@ final class SpreadsheetCalculator {
         let input = folder.appendingPathComponent("input.xlsx")
         try snapshot.write(to: input)
         let original = try Workbook(input)
-        let formulas = try original.allSheets.compactMap { reference -> (Workbook.Sheet, Worksheet, [CellAddress])? in
+        let worksheets = try original.allSheets.map { reference -> (Workbook.Sheet, Worksheet, [CellAddress]) in
             let sheet = try original.worksheet(reference)
-            let addresses = sheet.formulaCells
-            return addresses.isEmpty ? nil : (reference, sheet, addresses)
+            return (reference, sheet, sheet.formulaCells)
         }
-        guard !formulas.isEmpty else { return [:] }
-        if original.hasExternalLinks {
-            throw OfficeError("工作簿含外部链接，公式需要原始数据才能更新。")
-        }
+        guard worksheets.contains(where: { !$0.2.isEmpty }) else { return [:] }
         if original.date1904 {
             throw OfficeError("暂无法重算使用 1904 日期系统的工作簿。")
         }
         if runtime == nil { runtime = try IronCalcRuntime(resources) }
         guard let runtime else { throw OfficeError("无法加载离线计算引擎。") }
-        let addresses = Dictionary(formulas.map { reference, _, cells in
-            (reference.name, cells.map { [$0.row, $0.column] })
-        }, uniquingKeysWith: +)
-        let result = try runtime.calculate(Data(contentsOf: input, options: .mappedIfSafe), addresses: addresses)
+        let context = try worksheets.map { try original.calculationContext($0.0, grid: $0.1, formulas: $0.2) }
+        let payload = try JSONSerialization.data(withJSONObject: context)
+        let (result, issues) = try runtime.calculate(Data(contentsOf: input, options: .mappedIfSafe),
+                                                      context: String(decoding: payload, as: UTF8.self))
+        let reports = Dictionary(grouping: issues, by: \.sheet)
         let output = folder.appendingPathComponent("results.xlsx")
         try result.write(to: output)
         let calculated = try Workbook(output)
         var updates: SpreadsheetCalculation.Updates = [:]
-        for (reference, sheet, addresses) in formulas {
+        for (reference, sheet, addresses) in worksheets where !addresses.isEmpty {
             guard let calculatedSheet = calculated.allSheets.first(where: { $0.name == reference.name }) else {
                 throw OfficeError("计算结果缺少工作表“\(reference.name)”。")
             }
-            updates[reference.path] = try sheet.calculatedValues(from: calculated.worksheet(calculatedSheet), formulas: addresses)
+            updates[reference.path] = sheet.calculatedValues(from: try calculated.worksheet(calculatedSheet),
+                formulas: addresses, name: reference.name, issues: reports[reference.name] ?? [])
         }
         return updates
     }
@@ -125,12 +123,13 @@ private final class IronCalcRuntime {
         _ = try call("loadCalculationModule", [Self.makeBytes(module, in: js)])
     }
 
-    func calculate(_ workbook: Data, addresses: [String: [[Int]]]) throws -> Data {
-        let result = try call("calculateWorkbook", [Self.makeBytes(workbook, in: js), addresses, TimeZone.current.identifier])
-        guard let data = Self.readBytes(result, in: js), !data.isEmpty else {
+    func calculate(_ workbook: Data, context: String) throws -> (Data, [FormulaIssue]) {
+        let result = try call("calculateWorkbook", [Self.makeBytes(workbook, in: js), context, TimeZone.current.identifier])
+        guard let bytes = result.forProperty("bytes"), let data = Self.readBytes(bytes, in: js), !data.isEmpty,
+              let report = result.forProperty("report")?.toString() else {
             throw OfficeError("计算引擎没有返回工作簿结果。")
         }
-        return data
+        return (data, try JSONDecoder().decode([FormulaIssue].self, from: Data(report.utf8)))
     }
 
     private static func script(from module: String) -> String {

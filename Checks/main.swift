@@ -61,7 +61,176 @@ func checkOfflineCalculation(_ folder: URL, resources: URL) throws {
     try check(try reopened.package.data("xl/styles.xml") == styles, "style part changed")
     let savedFilter = try reopened.package.xml(sourcePath).rootElement()?.child("autoFilter")?.attr("ref")
     try check(savedFilter == "A1:D4", "filter range persisted")
+    try checkMoreFormulas(reopened, calculator)
+    try checkAdvanced(folder, calculator)
     print("XLSX: offline cross-sheet calculation, result caches, formulas, styles and filter persisted")
+}
+
+func checkMoreFormulas(_ workbook: Workbook, _ calculator: SpreadsheetCalculator) throws {
+    func put(_ label: String, _ value: String) throws {
+        try workbook.edit(CellAddress(label)!, sheet: 1, text: value, kind: value.hasPrefix("=") ? .formula : .number, replaceFormula: true)
+    }
+    @discardableResult func calculate() throws -> [FormulaIssue] {
+        let job = calculator.start(workbook.package.snapshot(updating: workbook.previewParts)) { _ in }
+        job.waitUntilFinished()
+        guard let updates = try job.result?.get() else { throw OfficeError("Missing formula results") }
+        try workbook.applyCalculation(updates)
+        return updates.values.flatMap(\.issues)
+    }
+    let sheet = try workbook.worksheet(1)
+    for (i, number) in [4, 2, 8, 2].enumerated() {
+        try put("A\(i+1)", String(number))
+        try put("B\(i+1)", String(i + 11))
+    }
+    let cases: [(String, String)] = [
+        ("ROWS(A1:B3)", "3"), ("COLUMNS(A1:B3)", "2"), ("ROW(A3)", "3"), ("COLUMN(B1)", "2"),
+        ("ADDRESS(3,2)", "$B$3"), ("INDIRECT(\"B3\")", "13"), ("SUM(OFFSET(A1,1,0,2,1))", "10"),
+        ("CHOOSE(2,7,9)", "9"), ("SWITCH(2,1,8,2,9,0)", "9"), ("LOOKUP(12,B1:B4,A1:A4)", "2"),
+        ("RANK(4,A1:A4)", "2"), ("RANK.EQ(4,A1:A4)", "2"), ("RANK.AVG(2,A1:A4)", "3.5"),
+        ("LARGE(A1:A4,2)", "4"), ("SMALL(A1:A4,2)", "2"), ("STDEV(A1:A4)", "2.82842712474619"),
+        ("STDEV.S(A1:A4)", "2.82842712474619"), ("STDEV.P(A1:A4)", "2.44948974278318"),
+        ("VAR.S(A1:A4)", "8"), ("VAR.P(A1:A4)", "6"), ("PERCENTILE.INC(A1:A4,0.5)", "3"),
+        ("QUARTILE.INC(A1:A4,2)", "3"), ("SUMSQ(A1:A4)", "88"), ("MROUND(17,5)", "15"),
+        ("CEILING.MATH(3.1)", "4"), ("FLOOR.MATH(3.1)", "3"), ("TRUNC(-12.34,1)", "-12.3"),
+        ("QUOTIENT(17,5)", "3"), ("SIGN(-4)", "-1"), ("EVEN(3)", "4"), ("ODD(2)", "3"),
+        ("EXP(0)", "1"), ("LOG(100,10)", "2"), ("LOG10(1000)", "3"), ("LN(1)", "0"),
+        ("PI()", "3.141592653589793"), ("SIN(0)", "0"), ("COS(0)", "1"), ("TAN(0)", "0"),
+        ("GCD(8,12)", "4"), ("LCM(8,12)", "24"), ("FACT(4)", "24"), ("COMBIN(4,2)", "6"),
+        ("ISLOGICAL(TRUE)", "1"), ("ISERR(1/0)", "1"), ("ISNONTEXT(1)", "1"), ("ISODD(3)", "1"),
+        ("ISEVEN(4)", "1"), ("ISFORMULA(A1)", "0"), ("ISREF(A1)", "1"), ("TYPE(A1)", "1"),
+        ("N(TRUE)", "1"), ("T(\"abc\")", "abc"), ("TRUE()", "1"), ("FALSE()", "0"),
+        ("XOR(TRUE,FALSE)", "1"), ("NA()", "#N/A"),
+        ("EDATE(DATE(2024,1,31),1)", "45351"), ("EOMONTH(DATE(2024,2,1),0)", "45351"),
+        ("YEARFRAC(DATE(2024,1,1),DATE(2025,1,1))", "1"), ("DATEDIF(DATE(2024,1,1),DATE(2024,3,1),\"m\")", "2"),
+        ("DAYS360(DATE(2024,1,1),DATE(2024,3,1))", "60"), ("DATEVALUE(\"2024-01-02\")", "45293"),
+        ("WEEKNUM(DATE(2024,1,1),2)", "1"), ("ISOWEEKNUM(DATE(2024,1,1))", "1"),
+        ("WORKDAY(DATE(2024,1,5),1)", "45299"), ("NETWORKDAYS(DATE(2024,1,5),DATE(2024,1,9))", "3"),
+        ("TIME(12,0,0)", "0.5"), ("TIMEVALUE(\"12:00\")", "0.5"), ("HOUR(0.5)", "12"),
+        ("MINUTE(TIME(2,3,4))", "3"), ("SECOND(TIME(2,3,4))", "4"),
+        ("CHAR(65)", "A"), ("CODE(\"A\")", "65"), ("UNICHAR(20013)", "中"), ("UNICODE(\"中\")", "20013"),
+        ("REPT(\"中\",3)", "中中中"), ("PROPER(\"one two\")", "One Two"), ("CLEAN(\"a\"&CHAR(10)&\"b\")", "ab"),
+        ("TEXTBEFORE(\"a-b\",\"-\")", "a"), ("TEXTAFTER(\"a-b\",\"-\")", "b"),
+        ("NUMBERVALUE(\"1,234.5\")", "1234.5"), ("FIXED(12.345,2)", "12.35"),
+        ("PMT(0,12,1200)", "-100"), ("PV(0,12,-100)", "1200"), ("FV(0,12,-100)", "1200"),
+        ("NPV(0,A1:A4)", "16"), ("NPER(0,-100,1200)", "12")
+    ]
+    for (i, item) in cases.enumerated() { try put("C\(i+1)", "=" + item.0) }
+    try put("D2", "=IF(COUNT(A1:A3)<ROWS(A1:A3),\"待补\",SUM(A1:A3))")
+    try calculate()
+    for (i, item) in cases.enumerated() {
+        let value = sheet.display(CellAddress("C\(i+1)")!)
+        let expected = item.1
+        let correct: Bool
+        if let x = Double(value), let y = Double(expected) { correct = abs(x - y) < 1e-9 }
+        else { correct = value == expected }
+        try check(correct, "\(item.0) got \(value), expected \(expected)")
+    }
+    try check(sheet.display(CellAddress("D2")!) == "14", "numeric subtotal")
+    try put("A2", "")
+    try calculate()
+    try check(sheet.display(CellAddress("D2")!) == "待补", "missing price")
+    try put("F1", "=SUBTOTAL(9,费用!B2:B4)")
+    try put("F2", "=SUBTOTAL(109,费用!B2:B4)")
+    try put("F3", "=AGGREGATE(14,7,费用!B2:B4,1)")
+    try calculate()
+    try check(sheet.display(CellAddress("F1")!) == "420" && sheet.display(CellAddress("F2")!) == "220", "manual hidden")
+    let options = try workbook.worksheet(0).options(for: CellAddress("A1")!)
+    try workbook.filter(options, values: ["华东"], sheet: 0)
+    try calculate()
+    try check(sheet.display(CellAddress("F1")!) == "340" && sheet.display(CellAddress("F2")!) == "140", "filtered totals")
+    try check(sheet.display(CellAddress("F3")!) == "140", "aggregate filtered")
+    try put("D3", "=IFERROR(NOT_A_FUNC(1),0)")
+    let issues = try calculate()
+    try check(issues.contains { $0.keep && $0.address.label == "D3" && $0.reason.contains("NOT_A_FUNC") }, "unknown diagnostic")
+    print("XLSX: \(cases.count) additional functions, missing inputs and unknown function location OK")
+}
+
+func checkAdvanced(_ folder: URL, _ calculator: SpreadsheetCalculator) throws {
+    let file = folder.appendingPathComponent("扩展公式.xlsx")
+    var book = try Workbook(file)
+    func put(_ ref: String, _ text: String, _ sheet: Int = 1) throws {
+        try book.edit(CellAddress(ref)!, sheet: sheet, text: text, kind: text.hasPrefix("=") ? .formula : .number, replaceFormula: true)
+    }
+    func calculate() throws {
+        let job = calculator.start(book.package.snapshot(updating: book.previewParts)) { _ in }
+        job.waitUntilFinished()
+        let updates = try job.result!.get()
+        try book.applyCalculation(updates)
+        let kept = updates.values.flatMap(\.issues).filter(\.keep)
+        try check(Set(kept.map(\.id)) == ["数据!E1","数据!F1","汇总!A1"], "isolation: \(kept)")
+    }
+    func expect(_ ref: String, _ expected: String, _ sheet: Int = 1) throws {
+        let value = try book.worksheet(sheet).value(CellAddress(ref)!).text
+        let matches = value == expected || (Double(value).map { abs($0 - (Double(expected) ?? .infinity)) < 0.000001 } ?? false)
+        try check(matches, "sheet \(sheet) \(ref) got \(value), expected \(expected)")
+    }
+    try put("B1","=SUM(报价表[金额])")
+    try put("B2","=1/0")
+    try put("B3","=IFERROR(B2,42)")
+    try put("B4","=AGGREGATE(1,6,B1:B3)")
+    try put("B5","=SUBTOTAL(9,报价表[金额])")
+    try put("D1","3")
+    try put("D2","=SEQUENCE(D1,2)")
+    try put("G2","=SUM(D2#)")
+    try put("G6","=N1:N4*2")
+    try put("H10","=SUM(OFFSET(N1,1,0,2,1))")
+    try put("H2","=FILTER(报价表[[数量]:[金额]],报价表[数量]>1)")
+    try put("H6","=SORT(UNIQUE(N1:N4))")
+    try put("K2","=TEXTSPLIT(\"甲,乙\",\",\")")
+    try put("N1","2"); try put("N2","1"); try put("N3","2"); try put("N4","4")
+    for (i,x) in [-100,60,60].enumerated() {
+        try put("O\(i+1)",String(x))
+        try put("P\(i+1)","=DATE(\(2024+i),1,1)")
+    }
+    let cases = [
+        ("SUM(VSTACK(N1:N2,N3:N4))","9"), ("SUM(HSTACK(N1:N2,N3:N4))","9"),
+        ("SUM(TAKE(N1:N4,2))","3"), ("SUM(DROP(N1:N4,2))","6"),
+        ("SUM(CHOOSECOLS(N1:O3,2))","20"), ("SUM(CHOOSEROWS(N1:N4,2,4))","5"),
+        ("COLUMNS(TRANSPOSE(N1:N4))","4"), ("ROWS(TOCOL(N1:O3))","6"), ("COLUMNS(TOROW(N1:O3))","6"),
+        ("LET(price,100,qty,4,price*qty)","400"), ("WORKDAY.INTL(DATE(2026,12,11),1,1)","46370"),
+        ("NETWORKDAYS.INTL(DATE(2026,12,11),DATE(2026,12,14),1)","2"), ("FORMULATEXT(B2)","=1/0"),
+        ("ERROR.TYPE(B2)","2"), ("REGEXTEST(\"abc123\",\"[0-9]+\")","1"),
+        ("REGEXEXTRACT(\"abc123\",\"[0-9]+\")","123"), ("REGEXREPLACE(\"abc123\",\"[0-9]+\",\"X\")","abcX"),
+        ("IRR(O1:O3)","0.130662386"), ("XIRR(O1:O3,P1:P3)","0.130404004"),
+        ("XNPV(0.1,O1:O3,P1:P3)","4.105043553"), ("RATE(12,-100,1000)","0.029228541"),
+        ("IPMT(0.01,1,12,1000)","-10"), ("PPMT(0.01,1,12,1000)","-78.848788678"),
+        ("MODE(N1:N4)","2"), ("PERCENTILE(N1:N4,0.5)","2"), ("QUARTILE(N1:N4,2)","2"),
+        ("AVERAGEA(N1:N4)","2.25"), ("CEILING.PRECISE(2.1)","3"), ("FLOOR.PRECISE(2.1)","2"),
+        ("INT(RAND())","0"), ("RANDBETWEEN(3,3)","3"), ("CONVERT(2,\"km\",\"m\")","2000"),
+        ("SHEET()","2"), ("SHEETS()","2"), ("CELL(\"address\",B1)","$B$1"),
+        ("MODE.SNGL(N1:N4)","2"), ("PERCENTILE.EXC(N1:N4,0.5)","2"), ("QUARTILE.EXC(N1:N4,2)","2"),
+        ("STDEVP(N1:N4)","1.089724736"), ("VAR(N1:N4)","1.583333333"), ("VARP(N1:N4)","1.1875")
+    ]
+    for (i,item) in cases.enumerated() { try put("Q\(i+1)","="+item.0) }
+    try calculate()
+    for (i,item) in cases.enumerated() { try expect("Q\(i+1)",item.1) }
+    try expect("E1","777",0); try expect("F1","888",0); try expect("A1","889")
+    try expect("B1","500"); try expect("B2","#DIV/0!"); try expect("B3","42")
+    try expect("B4","271"); try expect("B5","500")
+    try expect("E4","6"); try expect("G2","21"); try expect("J2","400")
+    try expect("G9","8"); try expect("H10","3")
+    try expect("H6","1"); try expect("H8","4"); try expect("L2","乙")
+    try book.save()
+    book = try Workbook(file)
+    try expect("E4","6")
+    try check(try book.worksheet(0).value(CellAddress("C2")!).formula == "[@数量]*[@单价]", "table formula preserved")
+    let savedXML = try book.package.xml("xl/worksheets/sheet2.xml").xmlString
+    try check(savedXML.contains("_xlpm.price") && savedXML.contains("_xlfn.SEQUENCE(D1,2)") && savedXML.contains("_xlfn.ANCHORARRAY(D2)") &&
+              savedXML.contains("_xlfn._xlws.FILTER(报价表"), "Excel storage syntax")
+    try check(try book.worksheet(1).value(CellAddress("G2")!).formula == "SUM(D2#)", "spill editor syntax")
+    try check(fails { try put("E3","99") }, "spill child was editable")
+    try put("D1","1"); try put("A2","3",0)
+    try calculate()
+    try expect("B1","700"); try expect("J3","400"); try expect("E4",""); try expect("G2","3")
+    try put("E3","99"); try put("D1","3")
+    try calculate()
+    try expect("D2","#SPILL!"); try expect("E3","99")
+    try put("E3","")
+    try calculate()
+    try expect("E4","6")
+    try put("D2","7")
+    try expect("E4","")
+    print("XLSX: table references, spill growth/shrink/obstruction, function values and error isolation OK")
 }
 
 func sheetPDF(_ workbook: Workbook, _ index: Int) throws -> PDFDocument {
@@ -549,7 +718,7 @@ func run() throws {
     try check(reopened.page(at: 0)?.annotations.contains { $0.type == "Highlight" } ?? false, "PDF highlight persisted")
     try check(reopened.page(at: 1)?.string?.contains("Merged page") ?? false, "merged page contents")
     let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-    try check(Set(names) == Set(["样例.xlsx", "无样式.xlsx", "样例.pptx", "批注样例.pdf", "附页.pdf", "阅读样例.docx", "阅读样例.doc", "长文.docx", "替换图.png", "替换图.jpg"]), "unexpected file copies")
+    try check(Set(names) == Set(["样例.xlsx", "扩展公式.xlsx", "无样式.xlsx", "样例.pptx", "批注样例.pdf", "附页.pdf", "阅读样例.docx", "阅读样例.doc", "长文.docx", "替换图.png", "替换图.jpg"]), "unexpected file copies")
     print("PDF: native highlight, note and merge persisted; no extra local file copies")
 }
 

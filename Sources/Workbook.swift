@@ -59,6 +59,8 @@ final class Workbook {
     let package: OfficePackage
     let sheets: [Sheet]
     let allSheets: [Sheet]
+    private var dynamicIndex: String?
+    private let hasOtherMetadata: Bool
     let hasExternalLinks: Bool
     let date1904: Bool
     private var styles: SheetStyles
@@ -80,6 +82,9 @@ final class Workbook {
         mainPath = try package.mainPart(type: "xl")
         main = try package.xml(mainPath)
         let relationships = try package.relationships(for: mainPath)
+        let metadata = relationships.values.first { $0.type.hasSuffix("/sheetMetadata") }
+        hasOtherMetadata = metadata != nil || package.entries.contains("xl/metadata.xml")
+        if let path = metadata?.path, let doc = try? package.xml(path) { dynamicIndex = Self.arrayIndex(doc) }
         hasExternalLinks = relationships.values.contains { $0.type.hasSuffix("/externalLink") }
         let declaredSheets = main.rootElement()?.child("sheets")?.namedChildren("sheet") ?? []
         allSheets = declaredSheets.enumerated().compactMap { localIndex, node in
@@ -115,6 +120,7 @@ final class Workbook {
     func worksheet(_ reference: Sheet) throws -> Worksheet {
         if let sheet = loaded[reference.path] { return sheet }
         let sheet = try Worksheet(document: package.xml(reference.path), shared: shared, signed: package.signed, styles: styles)
+        sheet.dynamicIndex = dynamicIndex
         loaded[reference.path] = sheet
         return sheet
     }
@@ -193,8 +199,8 @@ final class Workbook {
         } else {
             // Minimal OOXML exports can omit the style part and both declarations.
             let relPath = OfficePackage.relationshipPath(mainPath)
-            let rel = try package.xml(relPath)
-            let types = try package.xml("[Content_Types].xml")
+            let rel = try parts[relPath] ?? package.xml(relPath)
+            let types = try parts["[Content_Types].xml"] ?? package.xml("[Content_Types].xml")
             guard let links = rel.rootElement(), let contents = types.rootElement(),
                   let type = links.elements.compactMap({ $0.attr("Type") }).first(where: { $0.hasSuffix("/worksheet") }) else {
                 throw OfficeError("无法为此文件创建样式表。")
@@ -252,12 +258,19 @@ final class Workbook {
         package.snapshot(updating: updates.mapValues(\.xmlData)).parts
     }
 
-    func applyCalculation(_ updates: [String: Worksheet.Calculation]) throws {
+    @discardableResult
+    func applyCalculation(_ updates: [String: Worksheet.Calculation]) throws -> Bool {
         let targets = try allSheets.compactMap { reference -> (String, Worksheet, Worksheet.Calculation)? in
             guard let update = updates[reference.path] else { return nil }
             return (reference.path, try worksheet(reference), update)
         }
-        for (path, sheet, update) in targets where sheet.applyCalculation(update) { changed.insert(path) }
+        if targets.contains(where: { !$0.2.dynamicAnchors.isEmpty }) { try installDynamicMetadata() }
+        var modified = false
+        for (path, sheet, update) in targets where sheet.applyCalculation(update) {
+            changed.insert(path)
+            modified = true
+        }
+        return modified
     }
 
     func printArea(for sheet: Sheet) -> String? {
@@ -352,7 +365,8 @@ final class Worksheet {
     private let sheetData: XMLElement
     private let shared: [(String, Bool)]
     private var rows: [Int: XMLElement] = [:]
-    private var cells: [CellAddress: XMLElement] = [:]
+    fileprivate var dynamicIndex: String?
+    fileprivate var cells: [CellAddress: XMLElement] = [:]
     private(set) var frozen: SheetFreeze = .none
     private(set) var merges: [(CellAddress, CellAddress)] = [] {
         didSet { mergeIndex = nil }
@@ -377,7 +391,7 @@ final class Worksheet {
     }
     private(set) var lastRow = 1
     private var manualHidden: Set<Int> = []
-    private var hiddenRows: Set<Int> = []
+    fileprivate var hiddenRows: Set<Int> = []
     private(set) var visibilityRevision = 0
     private var filterRange: FilterRange?
     var savedFilterRange: FilterRange? { filterRange }
@@ -788,55 +802,90 @@ final class Worksheet {
     struct Calculation {
         var values: [CellAddress: FormulaCache] = [:]
         var arrayReferences: [CellAddress: String] = [:]
+        var dynamicAnchors: Set<CellAddress> = []
+        var letExpressions: [CellAddress: String] = [:]
+        var issues: [FormulaIssue] = []
     }
 
     var layoutCells: Dictionary<CellAddress, XMLElement>.Keys { cells.keys }
 
     var formulaCells: [CellAddress] { cells.keys.filter { cells[$0]?.child("f") != nil } }
 
-    func calculatedValues(from output: Worksheet, formulas: [CellAddress]) throws -> Calculation {
+    func calculatedValues(from output: Worksheet, formulas: [CellAddress], name: String, issues: [FormulaIssue]) -> Calculation {
+        var total = Calculation()
+        total.issues = issues
+        let blocked = Set(issues.filter(\.keep).map(\.address))
+        for address in formulas where !blocked.contains(address) {
+            do {
+                let result = try calculatedCell(from: output, address: address)
+                total.values.merge(result.values) { _, new in new }
+                total.arrayReferences.merge(result.arrayReferences) { _, new in new }
+                total.dynamicAnchors.formUnion(result.dynamicAnchors)
+                total.letExpressions.merge(result.letExpressions) { _, new in new }
+            } catch {
+                total.issues.append(FormulaIssue(sheet: name, row: address.row, column: address.column,
+                                                 reason: "无法安全写入结果，已保留原值。", keep: true))
+            }
+        }
+        return total
+    }
+
+    private func calculatedCell(from output: Worksheet, address: CellAddress) throws -> Calculation {
         let unsupported = OfficeError("工作簿包含暂不支持的公式或数组，已保留原公式结果。")
         var result = Calculation()
-        for address in formulas {
-            guard let source = cells[address], let formula = source.child("f"),
-                  let calculated = output.cells[address], let outputFormula = calculated.child("f"),
-                  formula.attr("t") != "dataTable" else { throw unsupported }
-            let cache = output.formulaCache(calculated)
-            guard cache.value != nil, cache.type != "e" || Self.supportedFormulaErrors.contains(cache.value ?? "") else {
+        guard let source = cells[address], let formula = source.child("f"),
+              let calculated = output.cells[address], let outputFormula = calculated.child("f"),
+              formula.attr("t") != "dataTable" else { throw unsupported }
+        let cache = output.formulaCache(calculated)
+        guard cache.value != nil, cache.type != "e" || Self.supportedFormulaErrors.contains(cache.value ?? "") else {
+            throw unsupported
+        }
+        // IronCalc emits the Excel _xlpm. names scoped by LET. Only take
+        // that encoding for new inputs that round-trip to the same formula.
+        if source.child("v") == nil, let raw = formula.stringValue, raw.contains("_xlfn.LET("),
+           let encoded = outputFormula.stringValue, encoded.contains("_xlpm."),
+           FormulaEdit.expression(encoded, storing: false) == FormulaEdit.expression(raw, storing: false) {
+            result.letExpressions[address] = encoded
+        }
+        result.values[address] = cache
+        let incoming = output.isDynamic(calculated)
+        let wasDynamic = isDynamic(source)
+        guard formula.attr("t") == "array" || outputFormula.attr("t") == "array" else { return result }
+        let originalRef = formula.attr("ref") ?? address.label
+        let newRef = outputFormula.attr("ref") ?? address.label
+        guard let original = Self.range(originalRef), original.0 == address,
+              let current = Self.range(newRef), current.0 == address,
+              original.1.row >= address.row, original.1.column >= address.column,
+              current.1.row >= address.row, current.1.column >= address.column else { throw unsupported }
+        if !wasDynamic && formula.attr("t") == "array" {
+            guard newRef == originalRef else { throw unsupported }
+        } else if incoming || wasDynamic {
+            guard wasDynamic || (source.attr("cm") == nil && source.attr("vm") == nil &&
+                  (formula.attr("t") ?? "normal") == "normal") else { throw unsupported }
+            if !wasDynamic { result.dynamicAnchors.insert(address) }
+        } else { throw unsupported }
+        if newRef != originalRef || result.dynamicAnchors.contains(address) { result.arrayReferences[address] = newRef }
+        if original.1 == address && current.1 == address { return result }
+        for (member, existing) in cells
+            where member != address && contains(member, in: original)
+            && (!contains(member, in: current) || output.cells[member] == nil) {
+            guard existing.child("f") == nil, existing.attr("cm") == nil, existing.attr("vm") == nil else {
                 throw unsupported
             }
-            result.values[address] = cache
-            guard formula.attr("t") == "array" || outputFormula.attr("t") == "array" else { continue }
-            guard formula.attr("t") == "array", let originalRef = formula.attr("ref"),
-                  let original = Self.range(originalRef), original.0 == address else { throw unsupported }
-            let newRef = outputFormula.attr("ref") ?? address.label
-            guard let current = Self.range(newRef), current.0 == address,
-                  original.1.row >= address.row, original.1.column >= address.column,
-                  current.1.row >= address.row, current.1.column >= address.column,
-                  newRef == originalRef || (source.attr("cm") != nil && calculated.attr("cm") != nil)
-            else { throw unsupported }
-            if newRef != originalRef { result.arrayReferences[address] = newRef }
-            for (member, existing) in cells
-                where member != address && contains(member, in: original)
-                && (!contains(member, in: current) || output.cells[member] == nil) {
-                guard existing.child("f") == nil, existing.attr("cm") == nil, existing.attr("vm") == nil else {
-                    throw unsupported
-                }
-                result.values[member] = .empty
+            result.values[member] = .empty
+        }
+        for (member, calculated) in output.cells where member != address && contains(member, in: current) {
+            let existing = cells[member]
+            let insideOriginal = contains(member, in: original)
+            guard calculated.child("f") == nil, existing?.child("f") == nil,
+                  existing?.attr("cm") == nil, existing?.attr("vm") == nil,
+                  insideOriginal || formulaCache(existing) == .empty,
+                  insideOriginal || !merges.contains(where: { contains(member, in: $0) }) else { throw unsupported }
+            let cached = output.formulaCache(calculated)
+            guard cached.type != "e" || Self.supportedFormulaErrors.contains(cached.value ?? "") else {
+                throw unsupported
             }
-            for (member, calculated) in output.cells where member != address && contains(member, in: current) {
-                let existing = cells[member]
-                let insideOriginal = contains(member, in: original)
-                guard calculated.child("f") == nil, existing?.child("f") == nil,
-                      existing?.attr("cm") == nil, existing?.attr("vm") == nil,
-                      insideOriginal || formulaCache(existing) == .empty,
-                      insideOriginal || !merges.contains(where: { contains(member, in: $0) }) else { throw unsupported }
-                let cached = output.formulaCache(calculated)
-                guard cached.type != "e" || Self.supportedFormulaErrors.contains(cached.value ?? "") else {
-                    throw unsupported
-                }
-                result.values[member] = cached
-            }
+            result.values[member] = cached
         }
         return result
     }
@@ -874,7 +923,15 @@ final class Worksheet {
             }
             changed = true
         }
+        for (address, expression) in calculation.letExpressions {
+            cells[address]?.child("f")?.setText(expression)
+            changed = true
+        }
         if !calculation.arrayReferences.isEmpty {
+            for address in calculation.dynamicAnchors {
+                cells[address]?.setAttr("cm", dynamicIndex ?? "1")
+                cells[address]?.child("f")?.setAttr("t", "array")
+            }
             for (address, reference) in calculation.arrayReferences {
                 cells[address]?.child("f")?.setAttr("ref", reference)
             }
@@ -914,8 +971,10 @@ final class Worksheet {
     func value(_ address: CellAddress) -> CellValue {
         let cell = cells[address]
         var value = contents(cell)
+        value.formula = value.formula.map { FormulaEdit.expression($0, storing: false) }
         if signed { value.restriction = "工作簿带有数字签名。" }
         else if protectedSheet { value.restriction = "此工作表已受保护。" }
+        else if isDynamic(cell) { value.restriction = nil }
         else if let f = cell?.child("f"), (f.attr("t") ?? "normal") != "normal" || f.attr("ref") != nil {
             value.restriction = "共享、数组或数据表公式只读。"
         }
@@ -958,6 +1017,7 @@ final class Worksheet {
 
     private func write(_ address: CellAddress, text: String, kind: CellKind) {
         let cell = cells[address] ?? createCell(address)
+        removeSpill(cell)
         cell.child("f")?.detach()
         cell.child("v")?.detach()
         cell.child("is")?.detach()
@@ -965,7 +1025,7 @@ final class Worksheet {
         if !text.isEmpty {
             if kind == .formula {
                 let formula = cell.newChild("f")
-                formula.stringValue = String(text.dropFirst())
+                formula.setText(FormulaEdit.expression(String(text.dropFirst()), storing: true))
                 cell.insert(formula, before: cell.child("extLst"))
             } else if kind == .text {
                 cell.setAttr("t", "inlineStr")
@@ -1245,5 +1305,125 @@ extension Worksheet {
         else { group.setAttr("count", String(remaining.count)) }
         merges = remaining.compactMap { $0.attr("ref").flatMap(Self.range) }
         return matches.count
+    }
+}
+
+struct FormulaIssue: Codable, Identifiable {
+    let sheet: String
+    let row: Int
+    let column: Int
+    let reason: String
+    let keep: Bool
+    var address: CellAddress { CellAddress(row: row, column: column) }
+    var id: String { sheet + "!" + address.label }
+    var detail: String { keep ? "结果未更新 · " + reason : "计算错误 · " + reason }
+}
+
+extension Workbook {
+    // Never replace unfamiliar metadata (rich data, linked data types etc.).
+    // Reuse an existing dynamic-array record, or create the standard XLDAPR part.
+    private static func arrayIndex(_ doc: XMLDocument) -> String? {
+        guard let root = doc.rootElement(),
+              let type = root.child("metadataTypes")?.namedChildren("metadataType").firstIndex(where: { $0.attr("name") == "XLDAPR" }),
+              let record = root.child("cellMetadata")?.namedChildren("bk").firstIndex(where: {
+                  $0.elements.count == 1 && $0.child("rc")?.attr("t") == String(type + 1)
+              }) else { return nil }
+        return String(record+1)
+    }
+
+    private func installDynamicMetadata() throws {
+        if dynamicIndex != nil { return }
+        guard !hasOtherMetadata else { throw OfficeError("此工作簿已有不兼容的单元格元数据。") }
+        let path = "xl/metadata.xml"
+        let relPath = OfficePackage.relationshipPath(mainPath)
+        let rels = try styleUpdates[relPath] ?? package.xml(relPath)
+        let types = try styleUpdates["[Content_Types].xml"] ?? package.xml("[Content_Types].xml")
+        guard let links = rels.rootElement(), let entries = types.rootElement(),
+              let rel = links.elements.compactMap({ $0.attr("Type") }).first(where: { $0.hasSuffix("/worksheet") }) else {
+            throw OfficeError("无法添加动态数组元数据。")
+        }
+        let metadata = try XMLDocument(xmlString: """
+        <metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray">
+        <metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes>
+        <futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata>
+        <cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>
+        """)
+        let link = links.newChild("Relationship")
+        link.setAttr("Id", "rId"+UUID().uuidString)
+        link.setAttr("Type", String(rel.dropLast("worksheet".count)) + "sheetMetadata")
+        link.setAttr("Target", "metadata.xml")
+        links.addChild(link)
+        let entry = entries.newChild("Override")
+        entry.setAttr("PartName", "/" + path)
+        entry.setAttr("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml")
+        entries.addChild(entry)
+        styleUpdates[relPath] = rels
+        styleUpdates["[Content_Types].xml"] = types
+        styleUpdates[path] = metadata
+        dynamicIndex = "1"
+        for grid in loaded.values { grid.dynamicIndex = dynamicIndex }
+    }
+
+    func calculationContext(_ sheet: Sheet, grid: Worksheet, formulas: [CellAddress]) throws -> [String: Any] {
+        var tables: [[String: Any]] = []
+        var filtered = grid.filteredRows
+        if let parts = grid.root.child("tableParts") {
+            let rels = try package.relationships(for: sheet.path, optional: true)
+            for part in parts.namedChildren("tablePart") {
+                guard let id = part.relationshipID, let path = rels[id]?.path,
+                      let table = try? package.xml(path).rootElement(),
+                      let bounds = table.attr("ref").flatMap(Worksheet.range),
+                      let columns = table.child("tableColumns")?.namedChildren("tableColumn").compactMap({ $0.attr("name") }),
+                      columns.count == bounds.1.column - bounds.0.column + 1 else { continue }
+                let header = table.attr("headerRowCount").flatMap(Int.init) ?? 1
+                let total = table.attr("totalsRowCount").flatMap(Int.init) ?? 0
+                let names = [table.attr("displayName"),table.attr("name")].compactMap { $0 }
+                tables.append(["names":names,"columns":columns,"r":bounds.0.row,"c":bounds.0.column,
+                               "bottom":bounds.1.row,"right":bounds.1.column,"header":header,"total":total])
+                if table.child("autoFilter")?.child("filterColumn") != nil {
+                    filtered.formUnion(grid.hiddenRows.filter { $0 > bounds.0.row && $0 <= bounds.1.row })
+                }
+            }
+        }
+        let cells = formulas.compactMap { address -> [Any]? in
+            guard let cell = grid.cells[address], let f = cell.child("f") else { return nil }
+            var kind = f.attr("t") ?? "normal"
+            if kind == "array" { kind = grid.isDynamic(cell) ? "dynamic" : "fixed" }
+            let last = f.attr("ref").flatMap(Worksheet.range)?.1 ?? address
+            return [address.row,address.column,f.stringValue ?? "",kind,[last.row,last.column],cell.child("v") == nil]
+        }
+        let merges = grid.merges.map { ["r":$0.0.row,"c":$0.0.column,"bottom":$0.1.row,"right":$0.1.column] }
+        let errors = grid.cells.compactMap { address, cell -> [Int]? in
+            cell.attr("t") == "e" && cell.child("f") == nil ? [address.row,address.column] : nil
+        }
+        return ["errorCells":errors,"name":sheet.name,"tables":tables,"cells":cells,"last":grid.lastRow,"merges":merges,
+                "filtered":Array(filtered),"hidden":Array(grid.hiddenRows),"canSpill":!hasOtherMetadata || dynamicIndex != nil]
+    }
+}
+
+extension Worksheet {
+    fileprivate var filteredRows: Set<Int> {
+        if hasAdvancedFilter, let range = filterRange {
+            return Set(hiddenRows.filter { range.rows.contains($0) && $0 != range.first.row })
+        }
+        return Set(hiddenRows.filter(excluded))
+    }
+
+    fileprivate func isDynamic(_ cell: XMLElement?) -> Bool {
+        guard let dynamicIndex, cell?.attr("cm") == dynamicIndex, let f = cell?.child("f"),
+              f.attr("t") == "array", let ref = f.attr("ref").flatMap(Self.range) else { return false }
+        return cell?.attr("r") == ref.0.label
+    }
+
+    private func removeSpill(_ cell: XMLElement) {
+        guard isDynamic(cell), let area = cell.child("f")?.attr("ref").flatMap(Self.range) else { return }
+        for (address, member) in cells where address != area.0 && contains(address,in:area) &&
+            member.child("f") == nil && member.attr("cm") == nil && member.attr("vm") == nil {
+            member.child("v")?.detach()
+            member.child("is")?.detach()
+            member.removeAttribute(forName:"t")
+        }
+        cell.removeAttribute(forName:"cm")
+        formulaRanges.removeAll { $0.0 == area.0 }
     }
 }

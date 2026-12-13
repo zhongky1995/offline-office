@@ -2,6 +2,28 @@
 
 [返回首页](../README.md)
 
+## Excel 离线重算
+
+coffice 通过系统 JavaScriptCore 加载内置的 IronCalc 和本地适配代码。计算线程处理工作簿快照，应用只把核对过的单元格结果、数组范围及必要的元数据写回原有 OOXML 部件。修改数据和应用或清除筛选会触发重算。打开已有文件时先显示文件内保存的值。
+
+0.5.7 增加以下函数。函数名可被识别，具体参数组合仍受计算引擎限制。
+
+| 类别 | 函数 |
+| --- | --- |
+| 筛选汇总 | `SUBTOTAL`、`AGGREGATE` |
+| 数组与文本 | `VSTACK`、`HSTACK`、`TEXTSPLIT`、`TAKE`、`DROP`、`CHOOSECOLS`、`CHOOSEROWS`、`SEQUENCE`、`TRANSPOSE`、`TOCOL`、`TOROW`、`LET` |
+| 工作日与诊断 | `WORKDAY.INTL`、`NETWORKDAYS.INTL`、`FORMULATEXT`、`ERROR.TYPE` |
+| 正则表达式 | `REGEXTEST`、`REGEXEXTRACT`、`REGEXREPLACE` |
+| 财务 | `IRR`、`XIRR`、`XNPV`、`RATE`、`IPMT`、`PPMT` |
+| 统计 | `MODE`、`MODE.SNGL`、`PERCENTILE`、`QUARTILE`、`PERCENTILE.EXC`、`QUARTILE.EXC`、`AVERAGEA`、`STDEVP`、`VAR`、`VARP` |
+| 取整、随机数与单位 | `CEILING.PRECISE`、`FLOOR.PRECISE`、`RAND`、`RANDBETWEEN`、`CONVERT` |
+| 工作簿信息 | `SHEET`、`SHEETS`、`CELL` |
+
+- `SUBTOTAL`、`AGGREGATE` 支持直接写明的编号、选项和单元格区域。复杂数组运算作为汇总参数时可能提示未更新。复杂筛选文件若无法区分手动隐藏和筛选隐藏，汇总结果需复核。
+- 支持已有 Excel 表的列、连续多列、当前行、表头和汇总行引用。普通单元格区域不会自动变成命名表。计算引擎只在临时副本中把表引用转成地址。动态数组应放在表格和合并区域之外，`A1#` 在文件中按 `_xlfn.ANCHORARRAY(A1)` 存储。
+- 不支持的函数、外部引用和可追踪的依赖链沿用原缓存。若同一工作簿有未更新的公式，无法确定目标的 `INDIRECT`、`OFFSET` 也会提示复核。使用 1904 日期系统的工作簿暂不重算。
+- `./Checks/run.sh --calculation-only` 在禁止对外联网及访问 LibreOffice 的沙箱中运行合成工作簿。`./Checks/editing.sh` 另测输入、错误定位、撤销和保存。
+
 ## 本地排版
 
 XLSX 使用 Core Graphics 和 PDFKit 在本地生成当前工作表的页面，可缩放、翻页。预览等待本次重算结束，读取包含未保存修改的临时副本，不会写回原件。支持常见纸型、横竖方向、页边距、矩形打印区域、分页符、合并区域、行高列宽、常用文本和数字格式、嵌入图片以及基础柱形、条形、折线和饼图。没有显式缩放设置时，适度缩放以适应页宽。超过 2,000 页时会提示缩小打印区域。
