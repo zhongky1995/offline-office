@@ -45,7 +45,7 @@ final class SheetStyleEditor {
 
     init(_ original: XMLDocument, change: SheetFormat) throws {
         self.change = change
-        document = try XMLDocument(data: original.xmlData, options: [.nodePreserveAll, .nodeLoadExternalEntitiesNever])
+        document = try XMLDocument(data: original.xmlData, options: OfficePackage.xmlOptions)
         guard let sheet = document.rootElement(), sheet.tag == "styleSheet" else { throw OfficeError("工作簿样式表无效。") }
         root = sheet
         masters = sheet.child("cellStyleXfs")?.namedChildren("xf") ?? []

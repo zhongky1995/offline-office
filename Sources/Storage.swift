@@ -176,8 +176,15 @@ final class OfficePackage {
         return data
     }
 
+    // Foundation can replay entity offsets at the wrong byte after multibyte
+    // text. Let it decode and re-escape entities instead of reusing offsets.
+    static let xmlOptions: XMLNode.Options = [
+        XMLNode.Options.nodePreserveAll.subtracting([.nodePreserveEntities, .nodePreserveCharacterReferences]),
+        .nodeLoadExternalEntitiesNever
+    ]
+
     func xml(_ path: String) throws -> XMLDocument {
-        let document = try XMLDocument(data: data(path), options: [.nodePreserveAll, .nodeLoadExternalEntitiesNever])
+        let document = try XMLDocument(data: data(path), options: Self.xmlOptions)
         guard document.dtd == nil, document.rootElement() != nil else {
             throw OfficeError("该 XML 部件无法安全编辑。")
         }
@@ -239,6 +246,13 @@ final class OfficePackage {
         let draftParts = snapshot(updating: documents.mapValues(\.xmlData).merging(binaries) { xml, _ in xml })
         let parts = draftParts.parts
         guard !parts.isEmpty else { return }
+        for (path, data) in parts where path.hasSuffix(".xml") || path.hasSuffix(".rels") {
+            let parser = XMLParser(data: data)
+            parser.shouldResolveExternalEntities = false
+            guard parser.parse(), parser.parserError == nil else {
+                throw OfficeError("无法验证 \(path) 的 XML 格式，原文件未被覆盖。")
+            }
+        }
         version = try replaceOriginal(url, expected: version) { draft in
             try Self.updateArchive(draft, parts: parts, removed: draftParts.removed)
         }

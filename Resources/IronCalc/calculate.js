@@ -288,7 +288,9 @@ function calculateWorkbook(bytes,context,timezone) {
                 if (cell.kind === "dataTable") throw Error("模拟运算表暂不支持。");
                 const raw = cell.raw || model.getCellContent(...cell.at).replace(/^=/,"");
                 if (!raw) throw Error("无法读取公式。");
-                const expanded = expandTables(raw,cell,book.tables);
+                // Some producers include the editor's leading '=' in <f>.
+                // Normalize on the calculation copy before setUserInput adds it.
+                const expanded = expandTables(raw.replace(/^=/,""),cell,book.tables);
                 const source = rewriteTotals(expanded,cell,book.sheets);
                 if (/\bAGGREGATE\s*\(/i.test(expanded)) cell.aggregate = expanded;
                 inspectFormula(source,cell,book);

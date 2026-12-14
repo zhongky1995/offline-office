@@ -7,6 +7,17 @@ private let accent = Color(red: 0.08, green: 0.43, blue: 0.37)
 struct WorkspaceView: View {
     @ObservedObject var workspace: Workspace
     @FocusState private var findFocused: Bool
+    private static let versionLabel: String = {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return [Workspace.appName, version].compactMap { $0 }.joined(separator: " ")
+    }()
+
+    private var versionBadge: some View {
+        Text(verbatim: Self.versionLabel)
+            .font(.system(size: 11).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .fixedSize()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -30,6 +41,9 @@ struct WorkspaceView: View {
                 statusBar
             } else {
                 welcome
+                    .overlay(alignment: .bottomLeading) {
+                        versionBadge.padding(.leading, 17).padding(.bottom, 10)
+                    }
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -319,6 +333,8 @@ struct WorkspaceView: View {
 
     private var statusBar: some View {
         HStack(spacing: 8) {
+            versionBadge
+            Divider().frame(height: 13)
             if !workspace.message.isEmpty {
                 Text(workspace.message).foregroundStyle(workspace.isDirty ? .secondary : .primary)
             } else {

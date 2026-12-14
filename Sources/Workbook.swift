@@ -650,7 +650,10 @@ final class Worksheet {
     private func contents(_ cell: XMLElement?) -> CellValue {
         guard let cell else { return CellValue() }
         let value = cell.child("v")?.stringValue ?? ""
-        let formula = cell.child("f").map { $0.stringValue ?? "" }
+        let formula = cell.child("f").map { node in
+            let raw = node.stringValue ?? ""
+            return raw.hasPrefix("=") ? String(raw.dropFirst()) : raw
+        }
         switch cell.attr("t") {
         case "s":
             guard let index = Int(value), shared.indices.contains(index) else {

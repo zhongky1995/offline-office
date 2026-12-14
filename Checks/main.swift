@@ -20,8 +20,10 @@ func checkOfflineCalculation(_ folder: URL, resources: URL) throws {
     let summary = try package.xml(summaryPath)
     let source = try package.xml(sourcePath)
     let row = summary.rootElement()!.child("sheetData")!.child("row")!
+    let description = ##""商品数量 "&TEXT(费用!B2,"#,##0")&" 件，合计 "&B1&" 元""##
     for (address, expression) in [("B1", "SUM(费用!B1:B3)"), ("C1", "_xlfn.XLOOKUP(\"华东\",费用!A2:A3,费用!B2:B3)"),
-                                  ("D1", "IF(费用!B2>130,\"更新\",\"未更新\")")] {
+                                  ("D1", "IF(费用!B2>130,\"更新\",\"未更新\")"),
+                                  ("E1", description), ("F1", "=" + description)] {
         let cell = row.newChild("c")
         cell.setAttr("r", address)
         let formula = cell.newChild("f")
@@ -58,6 +60,15 @@ func checkOfflineCalculation(_ folder: URL, resources: URL) throws {
     let reopenedSummary = try reopened.worksheet(1)
     try check(reopenedSummary.value(CellAddress("B1")!).text == "232", "cache persisted on reopen")
     try check(reopenedSummary.value(CellAddress("B1")!).formula == "SUM(费用!B1:B3)", "formula retained")
+    for label in ["E1", "F1"] {
+        let value = reopenedSummary.value(CellAddress(label)!)
+        try check(value.text == "商品数量 140 件，合计 232 元" && value.formula == description,
+                  "UTF-8 concatenation and a single editor equals sign in \(label)")
+    }
+    let saved = try FileVersion(sample)
+    let invalid = OfficePackage(base: reopened.package, parts: [summaryPath: Data("<x>商品&A1</x>".utf8)])
+    try check(fails { try invalid.save([:]) }, "malformed XML should block replacement")
+    try check(try FileVersion(sample) == saved, "invalid XML changed the original file")
     try check(try reopened.package.data("xl/styles.xml") == styles, "style part changed")
     let savedFilter = try reopened.package.xml(sourcePath).rootElement()?.child("autoFilter")?.attr("ref")
     try check(savedFilter == "A1:D4", "filter range persisted")
