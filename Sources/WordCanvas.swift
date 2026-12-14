@@ -25,7 +25,7 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private var epoch = 1
     private var loaded = false
     private var timeout: DispatchWorkItem?
-    private var selected: NSRange?
+    private(set) var selected: NSRange?
     private(set) var headings: [Heading] = []
     private(set) var count = 0
     private var paper = CGSize.zero
@@ -100,7 +100,8 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             if line.editable { return source.substring(with: line.range) }
             return NSNull()
         }
-        var result: [String: Any] = ["epoch": epoch, "force": serial == nil, "path": doc.mainPart,
+        let review = workspace?.reviewView ?? .markup
+        var result: [String: Any] = ["mode": review.mode, "comments": doc.review.marks, "epoch": epoch, "force": serial == nil, "path": doc.mainPart,
                                      "xml": doc.documentXML, "lines": lines]
         if let serial { result["serial"] = serial }
         if let caret, let i = map.lines.firstIndex(where: { NSMaxRange($0.range) >= caret }) {
@@ -120,9 +121,13 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     }
 
     func format(_ format: WordDocument.Format) throws -> Int {
-        guard let selected else { throw OfficeError("请在同一段内选择文字。") }
+        guard workspace?.reviewView != .original, let selected else { throw OfficeError("请在同一段内选择文字。") }
         try doc.format(format, range: selected, in: map)
         return NSMaxRange(selected)
+    }
+
+    func reveal(_ i: Int) {
+        if count > 0 { run("wordPage.reveal(index)", ["index":i]) }
     }
 
     func go(_ page: Int) { if count > 0 { run("wordPage.go(page)", ["page": page]) } }
@@ -186,6 +191,7 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         case "edit":
             guard let insert = body["insert"] as? String else { return }
             do {
+                guard w.reviewView != .original else { throw OfficeError("原文视图仅供阅读。") }
                 let target = try range(body, edit: true)
                 try w.typeWord(insert, range: target, page: map)
                 if !map.applyInline(insert, range: target) { map = doc.cursorPage() }

@@ -8,13 +8,14 @@ function markParagraphs(zip, live) {
     function walk(node) {
         if (node.localName === "p") {
             const i = index++;
-            if (typeof live.lines[i] !== "string") return;
+            if (omittedParagraph(node,live.mode)) { node.remove(); return; }
+
             const mark = xml.createElementNS(ns, "w:bookmarkStart");
             mark.setAttributeNS(ns, "w:name", token + i);
             mark.setAttributeNS(ns, "w:id", String(1000000 + i));
             node.append(mark);
         } else {
-            for (const child of node.children) walk(child);
+            for (const child of [...node.children]) walk(child);
         }
     }
     walk(body);
@@ -27,7 +28,9 @@ function bindParagraphs(surface, live) {
         if (!mark.id.startsWith(token)) continue;
         const i = Number(mark.id.slice(token.length)), p = mark.closest("p");
         mark.remove();
-        if (!p || p.textContent !== live.lines[i]) continue;
+        if (!p) continue;
+        p.dataset.review = String(i);
+        if (live.mode === "original" || p.textContent !== live.lines[i]) continue;
         p.dataset.ld = String(i);
         p.contentEditable = "true";
         p.spellcheck = false;
@@ -104,6 +107,29 @@ async function startEditing(initial) {
         const rect = getSelection().getRangeAt(0).getBoundingClientRect();
         if (focus && rect.height && (rect.top < 0 || rect.bottom > innerHeight))
             scrollBy(0, rect.top - innerHeight/2);
+    }
+    function reveal(i) {
+        const p = surface.querySelector('p[data-review="'+i+'"]');
+        surface.querySelectorAll("[data-focus-review]").forEach(node => node.removeAttribute("data-focus-review"));
+        if (p) {
+            p.dataset.focusReview = "";
+            p.scrollIntoView({block:"center"});
+            setTimeout(()=>p.removeAttribute("data-focus-review"),3000);
+        }
+    }
+    function highlights(data) {
+        if (!CSS.highlights || !globalThis.Highlight) return;
+        CSS.highlights.delete("cofficeComments");
+        if (data.mode !== "markup" || !data.comments?.length) return;
+        const marks = new Highlight();
+        for (const s of data.comments) {
+            const a = locate(s.i,s.start), b = locate(s.i,s.end);
+            if (!a || !b) continue;
+            const range = document.createRange();
+            range.setStart(a[1],a[2]); range.setEnd(b[1],b[2]);
+            marks.add(range);
+        }
+        CSS.highlights.set("cofficeComments",marks);
     }
     function visiblePage() {
         const pages = [...surface.querySelectorAll("section.docx")];
@@ -311,6 +337,7 @@ async function startEditing(initial) {
                     surface = stage; styles = css;
                     surface.removeAttribute("style");
                     lines = task.lines;
+                    highlights(task);
                     scrollTo(x,y);
                     if (target && (focus || task.caret)) place(target);
                     if (findKey) {
@@ -327,7 +354,7 @@ async function startEditing(initial) {
             }
         } finally { running = false; surface.inert = false; }
     }
-    globalThis.wordPage = {display,go,find,place,selection};
+    globalThis.wordPage = {display,go,find,place,selection,reveal};
     await display(initial);
     return true;
 }

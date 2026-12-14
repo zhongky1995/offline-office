@@ -8,9 +8,11 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
         let isWord: Bool
         let script: String
         let base64: String
+        let reviewMode: String
 
         init(_ url: URL, snapshot: OfficePackage.Snapshot? = nil,
-             editing: Bool = false, resources: URL = Bundle.main.resourceURL!.appendingPathComponent("Layout")) throws {
+             editing: Bool = false, review: ReviewView = .markup, resources: URL = Bundle.main.resourceURL!.appendingPathComponent("Layout")) throws {
+            reviewMode = review.mode
             let ext = url.pathExtension.lowercased()
             isWord = ext == "docx" || ext == "doc"
             let files = isWord ? ["jszip.min.js", "docx-preview.min.js"] : ["pptx.min.js"]
@@ -120,7 +122,7 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let input else { return }
         self.input = nil
-        webView.callAsyncJavaScript(input.script, arguments: ["input": input.base64, "isWord": input.isWord],
+        webView.callAsyncJavaScript(input.script, arguments: ["input": input.base64, "isWord": input.isWord, "reviewMode":input.reviewMode],
                                     in: nil, in: world) { [weak self] result in
             guard let self, self.completion != nil else { return }
             switch result {

@@ -15,6 +15,12 @@ body {margin:0; background:white; font-variant-ligatures:none; font-family:"Time
 body > svg {display:block}
 section.docx {margin:0 0 12px; width:595pt; min-height:842pt; padding:72pt; box-shadow:none}
 section.docx > * {flex-shrink:0}
+section.docx ins,section.docx ins * {color:#005ba8!important;text-decoration:underline!important}
+section.docx del,section.docx del * {color:#b32130!important;text-decoration:line-through!important}
+section.docx del + ins::before {content:"→";display:inline-block;color:#555;text-decoration:none;margin:0 .18em;font:normal .9em system-ui}
+section.docx del[data-old]::before {content:attr(data-old);color:#b32130;text-decoration:line-through;white-space:pre-wrap}
+section.docx [data-focus-review] {outline:2px solid #148472;outline-offset:3px;background:#effbf7}
+::highlight(cofficeComments) {background:#ffec99}
 `;
 document.head.append(fonts);
 
@@ -170,7 +176,21 @@ function paginate(page) {
 
 const load = isWord ? JSZip.loadAsync.bind(JSZip) : null;
 let editingArchive;
+
+// A whole inserted/deleted paragraph carries two changes: the text and
+// the paragraph mark. Don't leave a blank line in original or clean output.
+function omittedParagraph(p, mode) {
+    if (mode === "markup" || p.parentElement?.localName !== "body" || p.children.length !== 2) return false;
+    const kind = mode === "original" ? "ins" : "del";
+    const [props, body] = p.children;
+    if (props.localName !== "pPr" || body.localName !== kind) return false;
+    const style = [...props.children].find(el => el.localName === "rPr");
+    return !!style && [...style.children].some(el => el.localName === kind) &&
+        ![...props.children].some(el => el.localName === "sectPr");
+}
+
 async function wordPages(bytes, live = null, surface = root, styles = document.createElement("div")) {
+    const mode = live?.mode || (typeof reviewMode === "string" ? reviewMode : "markup");
     JSZip.loadAsync = async input => {
         // Reuse image, font and style parts during repagination. Only the
         // main XML changes; the archive in this world never goes to disk.
@@ -182,6 +202,16 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
         if (live) {
             markParagraphs(zip, live);
             editingArchive = zip;
+        }
+        if (!live && mode !== "markup" && zip.file("word/document.xml")) {
+            const part = zip.file("word/document.xml");
+            const xml = new DOMParser().parseFromString(await part.async("string"),"application/xml");
+            const ns = xml.documentElement.namespaceURI;
+            const paragraphs = [...xml.getElementsByTagNameNS(ns,"p")].filter(p => omittedParagraph(p,mode));
+            if (paragraphs.length) {
+                for (const p of paragraphs) p.remove();
+                zip.file(part.name,new XMLSerializer().serializeToString(xml));
+            }
         }
         const numbering = zip.file("word/numbering.xml");
         if (numbering) {
@@ -198,8 +228,22 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
     };
     if (!live) document.head.append(styles);
     const model = await docx.renderAsync(bytes, surface, styles, {
-        inWrapper:false, useBase64URL:!!live, experimental:true, renderAltChunks:false, ignoreLastRenderedPageBreak:true
+        renderChanges:true, inWrapper:false, useBase64URL:!!live, experimental:true, renderAltChunks:false, ignoreLastRenderedPageBreak:true
     });
+    for (const node of surface.querySelectorAll("del,ins")) {
+        const deleted = node.localName === "del";
+        if (mode !== "markup") {
+            if (deleted === (mode === "final")) node.remove();
+            else node.replaceWith(...node.childNodes);
+        } else if (live && deleted && !node.querySelector("img,svg,table")) {
+            // Redline glyphs should never become editable characters. WebKit
+            // selection offsets and the Swift model both count final text.
+            node.dataset.old = node.textContent;
+            node.replaceChildren();
+            node.contentEditable = "false";
+            node.setAttribute("aria-label","删除 " + node.dataset.old);
+        }
+    }
     if (live) bindParagraphs(surface, live);
     surface.querySelectorAll("a").forEach(a => a.removeAttribute("href"));
     const headingClasses = new Map();

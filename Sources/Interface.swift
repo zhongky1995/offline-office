@@ -95,10 +95,20 @@ struct WorkspaceView: View {
                 Button { workspace.openFind() } label: { Label("查找", systemImage: "magnifyingglass") }
                     .disabled(!workspace.canSearch)
                 if workspace.canReplaceWord {
-                    Button { workspace.replaceWordText() } label: { Label("替换文字…", systemImage: "text.cursor") }
+                    Button { workspace.replaceWordText() } label: { Label("替换…", systemImage: "text.cursor") }
+                        .disabled(workspace.reviewView == .original)
+                    Button { workspace.showReview.toggle() } label: {
+                        Label(workspace.reviewItems.isEmpty ? "审阅" : "审阅 \(workspace.reviewItems.count)",systemImage:"sidebar.right")
+                    }
+                    Menu("导出 PDF") {
+                        Button("红线版 PDF…") { workspace.exportWordPDF(.markup) }
+                        Button("最终版 PDF…") { workspace.exportWordPDF(.final) }
+                    }.fixedSize().disabled(!workspace.canExportWordPDF)
+                        .help(workspace.isDirty ? "请先按 ⌘S 保存，再导出 PDF" : "导出带红线或不带标记的 PDF")
+                } else {
+                    Button { workspace.exportWordPDF() } label: { Label("导出 PDF…", systemImage: "square.and.arrow.up") }
+                        .disabled(!workspace.canExportWordPDF)
                 }
-                Button { workspace.exportWordPDF() } label: { Label("导出 PDF…", systemImage: "square.and.arrow.up") }
-                    .disabled(!workspace.canExportWordPDF)
             case .workbook:
                 if workspace.showingGrid, let sheet = workspace.sheet {
                     let frozen = sheet.frozen
@@ -171,14 +181,18 @@ struct WorkspaceView: View {
                     .accessibilityLabel("下划线").help("切换下划线")
                 Button("字号…") { workspace.editWordSelection(askForSize: true) }
             }
-            .disabled(!workspace.canModifyWordSelection)
-            if workspace.previewBusy {
-                ProgressView().controlSize(.small)
-                Text("正在更新版面…").font(.caption).foregroundStyle(.secondary)
-            } else if !workspace.hasPDFSelection {
-                Text(workspace.wordCanvas == nil ? "在页面上选中文字后可编辑或设置格式。" : "点正文直接输入，选中文字可设置格式。").font(.caption).foregroundStyle(.secondary)
-            }
+            .disabled(!workspace.canModifyWordSelection || workspace.trackingWord || workspace.reviewView == .original)
+            Divider().frame(height:18)
+            Toggle("修订",isOn:Binding(get:{workspace.trackingWord},set:{workspace.trackWord($0)}))
+                .toggleStyle(.switch).controlSize(.small)
+                .help("记录正文的插入和删除，停止修订会保留已有记录")
+            Button { workspace.askReviewNote() } label: { Label("批注",systemImage:"text.bubble") }
+                .disabled(!workspace.hasPDFSelection || workspace.reviewView == .original)
+            if workspace.previewBusy { ProgressView().controlSize(.small) }
             Spacer()
+            Picker("修订显示",selection:Binding(get:{ workspace.reviewView },set:{workspace.selectReviewView($0)})) {
+                ForEach(ReviewView.allCases,id:\.self) { mode in Text(mode.rawValue).tag(mode) }
+            }.labelsHidden().pickerStyle(.segmented).frame(width:190)
         }
         .buttonStyle(.bordered)
         .padding(.horizontal, 17)
@@ -203,6 +217,10 @@ struct WorkspaceView: View {
                     }
                     WordPaper(canvas: canvas).id(ObjectIdentifier(canvas))
                         .overlay { if workspace.wordPageCount == 0 { ProgressView("正在排版…") } }
+                    if workspace.showReview {
+                        Divider()
+                        ReviewSidebar(workspace:workspace)
+                    }
                 }
             } else {
                 HStack(spacing: 0) {
@@ -1012,5 +1030,125 @@ private struct PaperNavigation: View {
                 }.buttonStyle(.plain).padding(8)
             }
         }.frame(width: 162).background(Color(nsColor: .controlBackgroundColor))
+    }
+}
+
+private struct ReviewSidebar: View {
+    @ObservedObject var workspace: Workspace
+
+    private var authors: [String] {
+        Set(workspace.reviewItems.map(\.author)).sorted()
+    }
+    private var visible: [ReviewItem] {
+        workspace.reviewItems.filter { workspace.reviewFilter.isEmpty || $0.author == workspace.reviewFilter }
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack {
+                Text("合同审阅").font(.title3.bold())
+                Text("\(visible.count)").monospacedDigit().foregroundStyle(.secondary)
+                Spacer()
+                Button("对比文档…") { workspace.compareWord() }
+                    .help("选择修改后的 DOCX，另存一份红线对比文档")
+                Button { workspace.showReview = false } label: { Image(systemName:"xmark") }
+                    .buttonStyle(.plain).accessibilityLabel("关闭审阅面板")
+            }
+            HStack {
+                Button { workspace.askReviewer() } label: {
+                    Label("署名 · " + workspace.reviewAuthor,systemImage:"person.crop.circle").lineLimit(1)
+                }.buttonStyle(.borderless).help("修改自己的审阅署名")
+                Spacer()
+                Picker("筛选审阅人",selection:$workspace.reviewFilter) {
+                    Text("全部审阅人").tag("")
+                    ForEach(authors,id:\.self) { Text($0).tag($0) }
+                }.labelsHidden().frame(maxWidth:146)
+            }
+            if workspace.reviewView == .original {
+                Text("原文视图仅供阅读").font(.caption).foregroundStyle(.secondary)
+            } else if !workspace.trackingWord {
+                Text("修订已关闭，直接编辑不会留痕。").font(.caption).foregroundStyle(.secondary)
+            }
+            if workspace.hasComplexChanges {
+                Text("存在复杂修订。部分版式或移动记录仅供参考，请用 Word 核对。")
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal:false,vertical:true)
+            }
+            Divider()
+            if visible.isEmpty {
+                VStack(spacing:12) {
+                    Image(systemName:"text.badge.checkmark").font(.system(size:28)).foregroundStyle(accent)
+                    Text("暂无修订或批注").font(.headline)
+                    Text("开启「修订」后，正文增删会留下记录。选中同一段内的文字可添加批注。")
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal:false,vertical:true)
+                }.padding(12).frame(maxWidth:.infinity,maxHeight:.infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:12) {
+                        ForEach(visible) { item in
+                            ReviewRow(workspace:workspace,item:item)
+                            Divider()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14).frame(width:298)
+        .background(Color(nsColor:.controlBackgroundColor))
+    }
+}
+
+private struct ReviewRow: View {
+    @ObservedObject var workspace: Workspace
+    let item: ReviewItem
+
+    private var timestamp: String {
+        if let value = ISO8601DateFormatter().date(from:item.date) {
+            return value.formatted(.dateTime.year().month().day().hour().minute())
+        }
+        return item.date
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:7) {
+            Button {
+                if let i = item.paragraph { workspace.wordCanvas?.reveal(i) }
+            } label: {
+                VStack(alignment:.leading,spacing:6) {
+                    HStack {
+                        Text(item.kind).fontWeight(.semibold).foregroundStyle(accent)
+                        Text(item.author).lineLimit(1)
+                        Spacer()
+                        if let i = item.paragraph {
+                            Text("第 \(i+1) 段").font(.caption).foregroundStyle(.secondary)
+                            Image(systemName:"arrow.up.forward").font(.caption2)
+                        }
+                    }
+                    if !timestamp.isEmpty { Text(timestamp).font(.caption).foregroundStyle(.secondary) }
+                    if !item.deleted.isEmpty {
+                        Text(item.deleted).strikethrough().foregroundStyle(.red).fixedSize(horizontal:false,vertical:true)
+                    }
+                    if !item.inserted.isEmpty {
+                        Text(item.inserted).underline().foregroundStyle(.blue).fixedSize(horizontal:false,vertical:true)
+                    }
+                    if let parent = item.parentID,
+                       let original = workspace.reviewItems.first(where: { $0.commentID == parent }) {
+                        Text("回复 \(original.author) · \(original.note)").lineLimit(2).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !item.note.isEmpty { Text(item.note).fixedSize(horizontal:false,vertical:true) }
+                    if !item.limitation.isEmpty {
+                        Text(item.limitation).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).help("定位到正文段落")
+            HStack {
+                if item.canDecide {
+                    Button { workspace.decideReview(item,accept:true) } label: { Label("接受",systemImage:"checkmark") }
+                        .buttonStyle(.borderedProminent)
+                    Button { workspace.decideReview(item,accept:false) } label: { Label("拒绝",systemImage:"xmark") }
+                } else if item.commentID != nil {
+                    Button { workspace.askReviewNote(item) } label: { Label("回复",systemImage:"arrowshape.turn.up.left") }
+                }
+            }.controlSize(.small)
+        }.padding(.leading,item.parentID == nil ? 0 : 14)
     }
 }

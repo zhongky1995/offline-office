@@ -73,6 +73,132 @@ final class Workspace: ObservableObject {
     @Published private(set) var formulaIssues: [FormulaIssue] = []
     @Published var showPDFNotes = false
     weak var pdfView: DocumentPDFView?
+    @Published var showReview = false
+    @Published var reviewFilter = ""
+    @Published private(set) var reviewView: ReviewView = .markup
+    @Published private(set) var reviewItems: [ReviewItem] = []
+    @Published private(set) var reviewAuthor = UserDefaults.standard.string(forKey:"coffice.reviewAuthor") ?? "审阅人"
+    var trackingWord: Bool { word?.review.tracking == true }
+    var canReview: Bool { wordCanvas != nil && word != nil }
+    var hasComplexChanges: Bool { word?.review.hasComplex == true }
+
+    private func syncReview(_ doc: WordDocument) {
+        doc.review.author = reviewAuthor
+        reviewItems = doc.review.items
+        if !reviewItems.contains(where: { $0.author == reviewFilter }) { reviewFilter = "" }
+    }
+
+    func selectReviewView(_ mode: ReviewView) {
+        guard let doc = word, reviewView != mode else { return }
+        invalidateWordPDF()
+        reviewView = mode
+        wordCanvas?.redraw(doc)
+        message = mode == .original ? "原文视图仅供阅读，切换到红线或最终视图即可编辑" :
+            (mode == .final ? "已隐藏修订标记，原有记录仍保留" : "红色删除线表示删除，蓝色下划线表示新增")
+    }
+
+    func configureReviewer(_ name: String) {
+        let value = String(name.trimmingCharacters(in:.whitespacesAndNewlines).prefix(80))
+        guard !value.isEmpty, !value.unicodeScalars.contains(where: { $0.value < 32 }) else { return }
+        reviewAuthor = value
+        word?.review.author = value
+        UserDefaults.standard.set(value,forKey:"coffice.reviewAuthor")
+    }
+
+    func askReviewer() {
+        let prompt = NSAlert()
+        prompt.messageText = "审阅人姓名"
+        prompt.informativeText = "此名称会写入此后新增的修订和批注，对收到文件的人可见。"
+        let field = NSTextField(frame:NSRect(x:0,y:0,width:300,height:26))
+        field.stringValue = reviewAuthor
+        prompt.accessoryView = field
+        prompt.addButton(withTitle:"确定"); prompt.addButton(withTitle:"取消")
+        prompt.window.initialFirstResponder = field
+        if prompt.runModal() == .alertFirstButtonReturn { configureReviewer(field.stringValue) }
+    }
+
+    private func changeReview(_ title: String, _ work: (WordDocument) throws -> Void) {
+        guard let doc = word, canReview else { return }
+        let before = capture()
+        do {
+            let copy = try WordDocument(package: OfficePackage(base:doc.package,parts:before.parts,removed:before.removed))
+            copy.review.author = reviewAuthor
+            copy.review.inheritSession(doc.review)
+            try work(copy)
+            word = copy
+            syncReview(copy)
+            invalidateWordPDF()
+            showReview = true
+            markChanged(title + "，按 ⌘S 保存",before:before)
+            wordCanvas?.redraw(copy)
+        } catch { cursorWarning(error) }
+    }
+
+    func trackWord(_ enabled: Bool) {
+        guard enabled != trackingWord else { return }
+        if enabled && reviewView == .original { reviewView = .markup }
+        changeReview(enabled ? "已开启修订" : "已停止记录新修订，原修订仍保留") {
+            try $0.review.setTracking(enabled)
+        }
+    }
+
+    func decideReview(_ item: ReviewItem, accept: Bool) {
+        changeReview(accept ? "已接受修订" : "已拒绝修订") {
+            try $0.review.decide(item,accept:accept)
+        }
+    }
+
+    func addReviewNote(_ text: String, range: NSRange?, parent: String? = nil) {
+        changeReview(parent == nil ? "已添加批注" : "已回复批注") {
+            try $0.review.comment(text,range:range,replyingTo:parent)
+        }
+    }
+
+    func askReviewNote(_ item: ReviewItem? = nil) {
+        let selection = wordCanvas?.selected
+        guard item != nil || selection != nil else { message = "请先在同一段内选中文字"; return }
+        let alert = NSAlert()
+        alert.messageText = item == nil ? "添加批注" : "回复批注"
+        alert.informativeText = item.map { $0.author + " · " + String($0.note.prefix(125)) } ?? "批注人 · " + reviewAuthor
+        let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:340,height:108))
+        let field = NSTextView(frame:scroll.bounds)
+        field.font = .systemFont(ofSize:14); field.isRichText = false
+        field.autoresizingMask = [.width]
+        field.textContainerInset = NSSize(width:6,height:5)
+        scroll.documentView = field
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        alert.accessoryView = scroll
+        alert.addButton(withTitle:"添加"); alert.addButton(withTitle:"取消")
+        alert.window.initialFirstResponder = field
+        if alert.runModal() == .alertFirstButtonReturn {
+            addReviewNote(field.string,range:selection,parent:item?.commentID)
+        }
+    }
+
+    func compareWord() {
+        guard let doc = word, let url else { return }
+        let open = NSOpenPanel()
+        open.title = "选择修改后的合同"
+        open.message = "以当前文档为原稿，对比正文和表格文字。红线版将另存，不会覆盖两份原件。"
+        open.allowedContentTypes = [UTType(filenameExtension:"docx")!]
+        open.directoryURL = url.deletingLastPathComponent()
+        guard open.runModal() == .OK, let other = open.url else { return }
+        do {
+            let diff = try doc.compared(to: WordDocument(other),author:reviewAuthor)
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = open.allowedContentTypes
+            panel.directoryURL = open.directoryURL
+            panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-红线对比.docx"
+            panel.message = "发现 \(diff.review.items.count) 处文字差异。沿用原稿的版式和批注，未对比格式、图片或页眉页脚。"
+            guard panel.runModal() == .OK, let dest = panel.url else { return }
+            try diff.writeComparison(to:dest,other:other)
+            if !isDirty { self.open(dest) }
+            else { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
+            message = "已另存红线对比 · " + dest.lastPathComponent
+        } catch { show(error,title:"无法生成红线对比") }
+    }
+
     private var word: WordDocument?
     private var wordPreviewData: Data?
     private var found: [PDFSelection] = []
@@ -96,6 +222,7 @@ final class Workspace: ObservableObject {
     private struct HistoryItem {
         let id: UUID
         var parts: [String: Data]
+        var removed: Set<String>
         let index: Int
         let address: CellAddress
         let run: Int?
@@ -136,7 +263,7 @@ final class Workspace: ObservableObject {
     }
 
     private func capture() -> HistoryItem {
-        HistoryItem(id: stateID, parts: currentParts(), index: index, address: address, run: selectedRun,
+        HistoryItem(id: stateID, parts: currentParts(), removed: archive?.removed ?? [], index: index, address: address, run: selectedRun,
                     caret: caret, issues: formulaIssues, pending: spreadsheetCalculation != nil)
     }
 
@@ -152,11 +279,18 @@ final class Workspace: ObservableObject {
     // relied on the disk copy must retain that copy for subsequent undo.
     private func preserveHistory() throws {
         guard let archive else { return }
-        for path in currentParts().keys where archive.entries.contains(path) {
+        for path in Set(currentParts().keys).union(archive.removed) {
+            if !archive.entries.contains(path) {
+                if case .word = editor {
+                    for i in past.indices where past[i].parts[path] == nil { past[i].removed.insert(path) }
+                    for i in future.indices where future[i].parts[path] == nil { future[i].removed.insert(path) }
+                }
+                continue
+            }
             guard past.contains(where: { $0.parts[path] == nil }) || future.contains(where: { $0.parts[path] == nil }) else { continue }
             let old = try archive.diskData(path)
-            for i in past.indices where past[i].parts[path] == nil { past[i].parts[path] = old }
-            for i in future.indices where future[i].parts[path] == nil { future[i].parts[path] = old }
+            for i in past.indices where past[i].parts[path] == nil && !past[i].removed.contains(path) { past[i].parts[path] = old }
+            for i in future.indices where future[i].parts[path] == nil && !future[i].removed.contains(path) { future[i].parts[path] = old }
         }
         trimHistory()
     }
@@ -209,8 +343,9 @@ final class Workspace: ObservableObject {
                 repaintSlide(next)
             case .word:
                 guard let old = word else { return }
-                let next = try WordDocument(package: OfficePackage(base: old.package, parts: item.parts))
+                let next = try WordDocument(package: OfficePackage(base: old.package, parts: item.parts, removed: item.removed))
                 word = next
+                syncReview(next)
                 caret = item.caret
                 if let wordCanvas { invalidateWordPDF(); wordCanvas.redraw(next, caret: caret) }
                 else { startPreview(.word, snapshot: next.previewSnapshot) }
@@ -287,10 +422,15 @@ final class Workspace: ObservableObject {
             text.utf16.count <= 2 && !text.contains("\n")
         caret = range.location
         let before = group ? nil : capture()
+        guard reviewView != .original else { throw OfficeError("原文视图仅供阅读。") }
         try doc.type(text, range: range, in: page)
+        if trackingWord || !reviewItems.isEmpty {
+            doc.review.refresh()
+            syncReview(doc)
+        }
         invalidateWordPDF()
         caret = range.location + text.utf16.count
-        markChanged("已编辑正文，按 ⌘S 保存", before: before)
+        markChanged(trackingWord ? "修订已记录，按 ⌘S 保存" : "已编辑正文，按 ⌘S 保存", before: before)
         lastTyping = text.contains("\n") ? .distantPast : now
     }
 
@@ -347,7 +487,7 @@ final class Workspace: ObservableObject {
 
     var canModifyWordSelection: Bool { canReplaceWord && hasPDFSelection && (wordCanvas != nil || !previewBusy) }
 
-    var canReplaceWord: Bool { url?.pathExtension.lowercased() == "docx" }
+    var canReplaceWord: Bool { word != nil && wordCanvas != nil }
 
     var isDirty: Bool { fileChanged || hasDraft }
     var hasDraft: Bool {
@@ -408,6 +548,8 @@ final class Workspace: ObservableObject {
                 reset(to: target, editor: .word)
                 if target.pathExtension.lowercased() == "docx", let document = try? WordDocument(target) {
                     word = document
+                    syncReview(document)
+                    showReview = trackingWord || !reviewItems.isEmpty
                     wordCanvas = WordCanvas(document, workspace: self)
                 } else {
                     message = target.pathExtension.lowercased() == "doc" ? "旧版 Word · 仅供阅读" : "此文档受保护或包含特殊结构，仅供阅读"
@@ -453,6 +595,10 @@ final class Workspace: ObservableObject {
         wordPageCount = 0
         exportWhenReady = false
         word = nil
+        showReview = false
+        reviewFilter = ""
+        reviewView = .markup
+        reviewItems = []
         wordPreviewData = nil
         showFind = false
         showNavigation = false
@@ -1240,8 +1386,9 @@ final class Workspace: ObservableObject {
                 }
             }
         }
+        let mode = reviewView
         let item = DispatchWorkItem { [weak self] in
-            let result = Result { try OfficeLayout.Input(url, snapshot: snapshot) }
+            let result = Result { try OfficeLayout.Input(url, snapshot: snapshot, review:mode) }
             DispatchQueue.main.async {
                 guard let self, self.previewID == id else { return }
                 switch result {
@@ -1532,7 +1679,8 @@ final class Workspace: ObservableObject {
 
     var canExportWordPDF: Bool { (wordPreviewData != nil || wordCanvas != nil) && !isDirty }
 
-    func exportWordPDF() {
+    func exportWordPDF(_ mode: ReviewView? = nil) {
+        if let mode, mode != reviewView { selectReviewView(mode) }
         if canExportWordPDF && wordCanvas != nil && wordPreviewData == nil {
             exportWhenReady = true
             if !previewBusy { startPreview(.word, snapshot: word?.previewSnapshot) }
@@ -1542,7 +1690,8 @@ final class Workspace: ObservableObject {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.directoryURL = url.deletingLastPathComponent()
-        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + ".pdf"
+        let suffix = reviewItems.isEmpty ? "" : "-" + reviewView.rawValue
+        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + suffix + ".pdf"
         panel.prompt = "导出"
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         do {
@@ -1642,7 +1791,7 @@ final class Workspace: ObservableObject {
     }
 
     func replaceWordText() {
-        guard canReplaceWord, let url else { return }
+        guard canReplaceWord, reviewView != .original, let url else { return }
         do {
             let current = try word ?? WordDocument(url)
             word = current
@@ -1670,14 +1819,20 @@ final class Workspace: ObservableObject {
             let choice = alert.runModal()
             guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
             let before = capture()
-            let count = try current.replace(query.stringValue, with: replacement.stringValue, all: choice == .alertSecondButtonReturn)
+            let staged = try WordDocument(package:OfficePackage(base:current.package,parts:before.parts,removed:before.removed))
+            staged.review.author = reviewAuthor
+            staged.review.inheritSession(current.review)
+            let count = try staged.replace(query.stringValue, with: replacement.stringValue, all: choice == .alertSecondButtonReturn)
             guard count > 0 else {
                 message = "未找到可直接替换的匹配文字"
                 return
             }
             markChanged("已替换 \(count) 处，按 ⌘S 保存", before: before)
-            if let wordCanvas { invalidateWordPDF(); wordCanvas.redraw(current) }
-            else { startPreview(.word, snapshot: current.previewSnapshot) }
+            word = staged
+            staged.review.refresh()
+            syncReview(staged)
+            if let wordCanvas { invalidateWordPDF(); wordCanvas.redraw(staged) }
+            else { startPreview(.word, snapshot: staged.previewSnapshot) }
         } catch { show(error, title: "无法替换正文") }
     }
 

@@ -91,16 +91,23 @@ final class OfficePackage {
     let url: URL
     private(set) var entries: Set<String>
     private var overlay: [String: Data] = [:]
+    // Undo after saving the first comment must also remove its new package
+    // parts, otherwise the deleted conversation remains in the ZIP.
+    private(set) var removed: Set<String> = []
+    func hasPart(_ path: String) -> Bool {
+        overlay[path] != nil || (entries.contains(path) && !removed.contains(path))
+    }
     private let cache: NSCache<NSString, NSData>
 
     // Edits and history share the archive on disk, with only changed parts in memory.
     // Keep the version from open/save so a restore never bypasses conflict checks.
-    init(base: OfficePackage, parts: [String: Data]) {
+    init(base: OfficePackage, parts: [String: Data], removed: Set<String> = []) {
         url = base.url
         version = base.version
         cache = base.cache
         entries = base.entries
         overlay = parts
+        self.removed = removed.intersection(entries).subtracting(parts.keys)
     }
 
     func diskData(_ path: String) throws -> Data {
@@ -131,17 +138,19 @@ final class OfficePackage {
         let url: URL
         let version: FileVersion
         let parts: [String: Data]
+        let removed: Set<String>
 
         func write(to draft: URL) throws {
             guard try FileVersion(url) == version else { throw OfficeError("原文件已在其他程序中更改。") }
             try FileManager.default.copyItem(at: url, to: draft)
             guard try FileVersion(url) == version else { throw OfficeError("读取期间原文件发生了变化。") }
-            try OfficePackage.updateArchive(draft, parts: parts)
+            try OfficePackage.updateArchive(draft, parts: parts, removed: removed)
         }
     }
 
     func snapshot(updating parts: [String: Data]) -> Snapshot {
-        Snapshot(url: url, version: version, parts: overlay.merging(parts) { _, new in new })
+        let merged = overlay.merging(parts) { _, new in new }
+        return Snapshot(url: url, version: version, parts: merged, removed: removed.subtracting(merged.keys))
     }
 
     private static func validPart(_ path: String) -> Bool {
@@ -157,7 +166,7 @@ final class OfficePackage {
     }
 
     func data(_ path: String) throws -> Data {
-        guard entries.contains(path) || overlay[path] != nil, Self.validPart(path) else {
+        guard hasPart(path), Self.validPart(path) else {
             throw OfficeError("Office 文件缺少所需部件，或使用了不受支持的部件名称。")
         }
         if let data = overlay[path] { return data }
@@ -197,7 +206,7 @@ final class OfficePackage {
     func relationships(for part: String, optional: Bool = false) throws -> [String: Relation] {
         let folder = Array(part.split(separator: "/").dropLast().map(String.init))
         let relationPath = Self.relationshipPath(part)
-        if optional && !entries.contains(relationPath) { return [:] }
+        if optional && !hasPart(relationPath) { return [:] }
         let document = try xml(relationPath)
         var result: [String: Relation] = [:]
         for child in document.rootElement()?.namedChildren("Relationship") ?? [] {
@@ -227,17 +236,26 @@ final class OfficePackage {
 
     func save(_ documents: [String: XMLDocument], binaries: [String: Data] = [:]) throws {
         guard !signed else { throw OfficeError("该 Office 文件带有数字签名，仅支持阅读。") }
-        let parts = snapshot(updating: documents.mapValues(\.xmlData).merging(binaries) { xml, _ in xml }).parts
+        let draftParts = snapshot(updating: documents.mapValues(\.xmlData).merging(binaries) { xml, _ in xml })
+        let parts = draftParts.parts
         guard !parts.isEmpty else { return }
         version = try replaceOriginal(url, expected: version) { draft in
-            try Self.updateArchive(draft, parts: parts)
+            try Self.updateArchive(draft, parts: parts, removed: draftParts.removed)
         }
         cache.removeAllObjects()
+        entries.subtract(draftParts.removed)
+        removed.removeAll()
         entries.formUnion(parts.keys)
         overlay.removeAll()
     }
 
-    static func updateArchive(_ archive: URL, parts: [String: Data]) throws {
+    static func updateArchive(_ archive: URL, parts: [String: Data], removed: Set<String> = []) throws {
+        if !removed.isEmpty {
+            guard removed.allSatisfy({ validPart($0) && $0.hasPrefix("word/") && parts[$0] == nil }) else {
+                throw OfficeError("无法安全撤销 Word 审阅部件。")
+            }
+            _ = try localCommand("/usr/bin/zip", ["-dq", archive.path] + removed.sorted())
+        }
         guard !parts.isEmpty else { return }
         let staging = archive.deletingLastPathComponent()
             .appendingPathComponent("parts-\(UUID().uuidString)", isDirectory: true)

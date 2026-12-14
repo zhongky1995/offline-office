@@ -155,11 +155,11 @@ final class WordDocument {
         }
     }
 
-    private static func contents(of run: XMLElement) -> String {
+    static func contents(of run: XMLElement) -> String {
         run.namedChildren("t").compactMap(\.stringValue).joined()
     }
 
-    private static func setContents(_ text: String, in run: XMLElement) {
+    static func setContents(_ text: String, in run: XMLElement) {
         let nodes = run.namedChildren("t")
         let first = nodes.first ?? run.newChild("t")
         if first.parent == nil { run.addChild(first) }
@@ -209,12 +209,14 @@ final class WordDocument {
         }
     }
 
-    var previewSnapshot: OfficePackage.Snapshot { package.snapshot(updating: [path: document.xmlData]) }
+    var previewSnapshot: OfficePackage.Snapshot { package.snapshot(updating: reviewParts.mapValues(\.xmlData)) }
 
     let package: OfficePackage
-    private let path: String
-    private let document: XMLDocument
-    private let body: XMLElement
+    let path: String
+    let document: XMLDocument
+    let body: XMLElement
+    let review = WordReview()
+    var reviewParts: [String: XMLDocument] { review.modified.merging([path: document]) { _, new in new } }
 
     convenience init(_ url: URL) throws { try self.init(package: OfficePackage(url)) }
 
@@ -232,10 +234,12 @@ final class WordDocument {
             let flags = ["1", "true", "on"]
             let protected = root?.child("documentProtection")?.attributeValue("enforcement").map(flags.contains) ?? false
             let tracked = root?.child("trackRevisions").map { flags.contains($0.attributeValue("val") ?? "1") } ?? false
-            guard !protected, !tracked, root?.child("writeProtection") == nil else {
-                throw OfficeError("该文档启用了保护或修订，仅支持阅读。")
+            review.tracking = tracked
+            guard !protected, root?.child("writeProtection") == nil else {
+                throw OfficeError("该文档启用了保护，仅支持阅读。")
             }
         }
+        try review.load(self)
     }
 
     func replace(_ query: String, with replacement: String, all: Bool) throws -> Int {
@@ -246,6 +250,24 @@ final class WordDocument {
             throw OfficeError("请填写要查找的文字。查找和替换支持单行文字。")
         }
         guard query != replacement else { throw OfficeError("查找和替换的文字相同。") }
+        if review.tracking {
+            let page = cursorPage()
+            var hits: [(XMLElement, NSRange)] = []
+            for line in page.lines where line.editable {
+                let value = WordReview.visible(line.paragraph) as NSString
+                var offset = 0
+                while offset < value.length {
+                    let hit = value.range(of: query, options: .literal, range: NSRange(location: offset, length: value.length-offset))
+                    if hit.location == NSNotFound { break }
+                    hits.append((line.paragraph, hit))
+                    if !all { break }
+                    offset = NSMaxRange(hit)
+                }
+                if !all && !hits.isEmpty { break }
+            }
+            for (p, r) in hits.reversed() { try review.edit(p, range: r, text: replacement) }
+            return hits.count
+        }
         var changed = 0
         for group in editableGroups() {
             changed += group.replace(query, with: replacement, all: all)
@@ -254,7 +276,7 @@ final class WordDocument {
         return changed
     }
 
-    func save() throws { try package.save([path: document]) }
+    func save() throws { try package.save(reviewParts) }
 
     private func editableGroups(preserveStyle: Bool = true) -> [TextGroup] {
         var groups: [TextGroup] = []
@@ -274,7 +296,7 @@ final class WordDocument {
                 let startedInsideField = fieldDepth > 0
                 let containsField = node.elements.contains { $0.hasDescendant("fldChar") }
                 inspectFieldMarkers(node)
-                guard allowed, !startedInsideField, !containsField else { return }
+                guard allowed, !startedInsideField, !containsField, !review.hasStructuralChange(node) else { return }
                 groups.append(contentsOf: paragraphGroups(node, preserveStyle: preserveStyle))
                 return
             }
@@ -313,7 +335,7 @@ final class WordDocument {
     }
 }
 
-private extension XMLElement {
+extension XMLElement {
     func attributeValue(_ name: String) -> String? { attributes?.first { $0.tag == name }?.stringValue }
 
     func hasDescendant(_ name: String) -> Bool {
@@ -361,6 +383,9 @@ extension WordDocument {
             NSMaxRange($0.range) >= NSMaxRange(range) }), range.length > 0 else {
             throw OfficeError("请在一个普通段落内选中文字。")
         }
+        guard !review.tracking && !WordReview.hasMarkup(line.paragraph) else {
+            throw OfficeError("修订模式或带标记的段落暂不支持更改格式。")
+        }
         let nodes = line.paragraph.namedChildren("r").flatMap { $0.namedChildren("t") }
         let local = NSRange(location: range.location - line.range.location, length: range.length)
         try apply(format, to: Match(nodes: nodes, range: local, context: ""))
@@ -389,7 +414,10 @@ extension WordDocument {
                 for c in n.elements { markers(c) }
             }
             markers(node)
-            let ordinary = allowed && !insideField && node.elements.allSatisfy { run in
+            let ordinary = allowed && !insideField && (!review.hasStructuralChange(node) || review.newParagraphRun(node) != nil) && node.elements.allSatisfy { run in
+                if ["commentRangeStart","commentRangeEnd"].contains(run.tag) { return true }
+                if ["ins","del"].contains(run.tag) { return WordReview.simpleChange(run) }
+                if WordReview.isCommentMark(run) { return true }
                 if ["pPr", "proofErr", "bookmarkStart", "bookmarkEnd"].contains(run.tag) { return true }
                 return run.tag == "r" && run.child("rPr")?.child("vanish") == nil &&
                     run.child("rPr")?.child("webHidden") == nil &&
@@ -397,7 +425,7 @@ extension WordDocument {
             }
             if !lines.isEmpty { text.append(NSAttributedString(string: "\n")) }
             let start = text.length
-            let value = node.namedChildren("r").map(Self.contents).joined()
+            let value = WordReview.visible(node)
             text.append(NSAttributedString(string: value))
             lines.append(.init(paragraph: node, range: NSRange(location: start, length: text.length - start), editable: ordinary))
         }
@@ -416,6 +444,32 @@ extension WordDocument {
         let a = lines[first].paragraph, b = lines[last].paragraph
         let start = range.location - lines[first].range.location
         let end = NSMaxRange(range) - lines[last].range.location
+        if review.tracking || lines[first...last].contains(where: { WordReview.hasMarkup($0.paragraph) }) {
+            guard first == last else { throw OfficeError("修订时请在同一段内修改文字。") }
+            let pieces = replacement.components(separatedBy:"\n")
+            if pieces.count > 1 {
+                guard review.tracking, a.parent === body, end == lines[first].range.length,
+                      a.child("pPr")?.child("sectPr") == nil else {
+                    throw OfficeError("请在正文段末回车新增条款，暂不支持在修订中拆分段落或单元格。")
+                }
+            }
+            try review.edit(a, range: NSRange(location: start, length: end-start), text:pieces[0])
+            var previous = a
+            for piece in pieces.dropFirst() {
+                let p = body.newChild("p")
+                if let style = a.child("pPr")?.copy() as? XMLElement {
+                    style.child("rPr")?.child("ins")?.detach()
+                    p.addChild(style)
+                }
+                let run = body.newChild("r")
+                Self.setContents(piece,in:run)
+                p.addChild(run)
+                body.insertChild(p,at:previous.index+1)
+                review.markParagraph(p,deleting:false,date:ISO8601DateFormatter().string(from:Date()))
+                previous = p
+            }
+            return
+        }
         let pieces = replacement.components(separatedBy: "\n")
         let runs = a.namedChildren("r")
         let tail = b.namedChildren("r")
