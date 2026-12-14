@@ -72,9 +72,61 @@ func checkOfflineCalculation(_ folder: URL, resources: URL) throws {
     try check(try reopened.package.data("xl/styles.xml") == styles, "style part changed")
     let savedFilter = try reopened.package.xml(sourcePath).rootElement()?.child("autoFilter")?.attr("ref")
     try check(savedFilter == "A1:D4", "filter range persisted")
+    try checkDecimalArithmetic(folder, calculator)
     try checkMoreFormulas(reopened, calculator)
     try checkAdvanced(folder, calculator)
     print("XLSX: offline cross-sheet calculation, result caches, formulas, styles and filter persisted")
+}
+
+func checkDecimalArithmetic(_ folder: URL, _ calculator: SpreadsheetCalculator) throws {
+    let file = folder.appendingPathComponent("decimals.xlsx")
+    try FileManager.default.copyItem(at: folder.appendingPathComponent("样例.xlsx"), to: file)
+    let book = try Workbook(file)
+    func put(_ ref: String, _ text: String, _ sheet: Int = 1) throws {
+        try book.edit(CellAddress(ref)!, sheet: sheet, text: text, kind: text.hasPrefix("=") ? .formula : .number, replaceFormula: true)
+    }
+    for i in 1...150 { try put("J\(i)", "0.1") }
+    try put("K1", "0.1")
+    try put("K2", "0.2")
+    try put("K3", "=-0.3")
+    try put("K4", "0.1", 0)
+    try put("K5", "0.2", 0)
+    try put("K6", "0.3", 0)
+    try book.edit(CellAddress("K4")!, sheet: 1, text: "42", kind: .text)
+    let cases = [
+        ("0.1+0.2","0.3"), ("K1+K2+K3","0"), ("0.3-0.2","0.1"),
+        ("SUM(J1:J150)","15"), ("SUM(K1:K6)","0"), ("SUM(费用!K4:K5)","0.3"),
+        ("SUM(K1,K2)-0.3","0"), ("AVERAGE(K1:K2)","0.15"), ("SUBTOTAL(109,K1:K2)","0.3"),
+        ("IF(L1=0.3,1,0)","1"), ("L1*10","3"), ("L1-0.3","0"), ("(1.2-1)*100","20"),
+        ("0.1*0.2","0.02"), ("0.3/0.1","3"), ("10%+20%","0.3"),
+        ("0.000000000000001+0.000000000000002","0.000000000000003"),
+        ("1+0.000000000000001-1","0.000000000000001"),
+        ("SUM(K1:K2,K1:K2)","0.6"), ("1/0","#DIV/0!"), ("SUM(L20:L20)","#DIV/0!"),
+        ("SUMIF(K1:K2,\">0\")","0.3"), ("SUMIFS(K1:K2,K1:K2,\">0\")","0.3"),
+        ("AVERAGEIF(K1:K2,\">0\")","0.15"), ("AGGREGATE(9,7,K1:K2)","0.3"),
+        ("ROUND(1.005,2)","1.01"), ("ROUND(-1.005,2)","-1.01"),
+        ("SUMPRODUCT(K1:K2,K1:K2)","0.05"), ("PRODUCT(K1:K2)","0.02"),
+        ("IF(TRUE,K1+K2,0)","0.3"), ("SUM(K1:K2)=0.3","1")
+    ]
+    for (i,item) in cases.enumerated() { try put("L\(i+1)", "="+item.0) }
+    try put("M1","=1/3")
+    let job = calculator.start(book.package.snapshot(updating: book.previewParts)) { _ in }
+    job.waitUntilFinished()
+    try book.applyCalculation(job.result!.get())
+    try book.save()
+    let sheet = try Workbook(file).worksheet(1)
+    for (i,item) in cases.enumerated() {
+        let a = CellAddress("L\(i+1)")!
+        let v = sheet.value(a)
+        try check(v.formula == item.0, "decimal correction changed \(item.0)")
+        try check(v.text == item.1, "\(item.0) cached \(v.text) instead of \(item.1)")
+    }
+    try check(Double(sheet.display(CellAddress("M1")!)) == 1.0 / 3, "non-terminating division")
+    let a = CellAddress("L1")!
+    let block = try GridBlock(sheet: sheet, selection: GridSelection(a))
+    try check(block.plainText(in: sheet) == "0.3", "clipboard decimal result")
+    try check(sheet.gridDisplay(a, style: sheet.cellStyle(a)).text == "0.3", "grid decimal result")
+    print("XLSX: \(cases.count) decimal checks, formula retention, grid and clipboard OK")
 }
 
 func checkMoreFormulas(_ workbook: Workbook, _ calculator: SpreadsheetCalculator) throws {

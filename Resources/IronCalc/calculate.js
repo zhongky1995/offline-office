@@ -252,14 +252,231 @@ function inspectFormula(source,cell,book,seen = new Set()) {
     }
 }
 
-function calculateWorkbook(bytes,context,timezone) {
+// Use scaled integers for finite decimal arithmetic. Only replace a scalar
+// in the transient model when the exact answer round-trips as a number.
+// Excel formulas and their dependencies in the source file stay untouched.
+function decimalCorrections(model, book, cells, literal) {
+    if (!literal) return;
+    const unit = 10n ** 30n, limit = unit * unit;
+    const fallback = Symbol("engine");
+    function divide(a,b) {
+        if (!b || a % b) throw fallback;
+        return a/b;
+    }
+    function decimal(text) {
+        if (!text || text.length > 80) throw fallback;
+        const m = /^([+-]?)(\d*)\.?(\d*)(?:[eE]([+-]?\d+))?$/.exec(text);
+        if (!m || !(m[2] || m[3])) throw fallback;
+        const places = 30 + Number(m[4] || 0) - m[3].length;
+        if (places < 0 || places > 60) throw fallback;
+        const n = BigInt(m[2]+m[3]) * 10n ** BigInt(places);
+        if (n >= limit) throw fallback;
+        return m[1] === "-" ? -n : n;
+    }
+
+    const key = (r,c) => r*16384+c;
+    const observed = [];
+    for (const sheet of book.sheets.values()) sheet.formulas = new Map();
+    for (const cell of cells) {
+        cell.sheet.formulas.set(key(cell.r,cell.c),cell);
+        if (/\bFORMULATEXT\s*\(/i.test(cell.raw)) observed.push(...cell.dependencies);
+    }
+    let budget = 250000;
+    function input(sheet,r,c,aggregate) {
+        if (--budget < 0) throw fallback;
+        const at = [sheet.index,r,c];
+        if (model.getCellArrayStructure(...at) !== "SingleCell") throw fallback;
+        const type = model.getCellType(...at);
+        if (type !== 1) {
+            if (aggregate && (type === 2 || type === 4)) return null;
+            throw fallback;
+        }
+        const formula = sheet.formulas.get(key(r,c));
+        if (formula) return evaluate(formula);
+        const raw = literal(sheet.inputIndex,r,c);
+        if (raw === "") return aggregate ? null : 0n;
+        return decimal(raw);
+    }
+    function evaluate(cell) {
+        if (cell.exact === fallback) throw fallback; // cycle or unsupported expression
+        if (cell.exact !== undefined) return cell.exact;
+        cell.exact = fallback;
+        if (!cell.expression || cell.blocked || cell.kind !== "normal" ||
+            model.getCellType(...cell.at) !== 1 || model.getCellArrayStructure(...cell.at) !== "SingleCell") throw fallback;
+        const tokens = getTokens(cell.expression);
+        const chars = Array.from(cell.expression);
+        let pos = 0;
+        const peek = () => tokens[pos]?.token;
+        function requireToken(token) {
+            if (peek() !== token) throw fallback;
+            pos++;
+        }
+        function aggregate(name) {
+            requireToken("LeftParenthesis");
+            let total = name === "PRODUCT" ? unit : 0n, count = 0n;
+            function add(n) {
+                if (n === null) return;
+                total = name === "PRODUCT" ? divide(total*n,unit) : total+n;
+                if (total >= limit || total <= -limit) throw fallback;
+                count++;
+            }
+            while (true) {
+                const t = peek();
+                const next = tokens[pos+1]?.token;
+                if ((t?.Range || t?.Reference) && (next === "Comma" || next === "RightParenthesis")) {
+                    const area = reference(t,cell.sheet,book.sheets);
+                    const stop = Math.min(area.bottom,area.sheet.last);
+                    if ((stop-area.r+1)*(area.right-area.c+1) > budget) throw fallback;
+                    for (let r=area.r;r<=stop;r++) for (let c=area.c;c<=area.right;c++)
+                        add(input(area.sheet,r,c,true));
+                    pos++;
+                } else add(sum());
+                if (peek() !== "Comma") break;
+                pos++;
+            }
+            requireToken("RightParenthesis");
+            return name === "AVERAGE" ? divide(total,count) : count ? total : 0n;
+        }
+        // Restrict conditional sums to aligned ranges and simple numeric
+        // criteria. Let IronCalc handle coercions, wildcards and empty criteria.
+        function ranged(name) {
+            const {args,end} = argumentsOf(tokens,pos);
+            pos = end+1;
+            function area(arg) {
+                if (arg?.length !== 1) throw fallback;
+                const a = reference(arg[0].token,cell.sheet,book.sheets);
+                if (!a) throw fallback;
+                return a;
+            }
+            const product = name === "SUMPRODUCT";
+            const single = name.endsWith("IF");
+            const values = area(single ? args[2] || args[0] : args.shift());
+            if (single && args.length === 3) args.pop();
+            const filters = [];
+            while (args.length) {
+                const a = area(args.shift());
+                if (a.right-a.c !== values.right-values.c || a.bottom-a.r !== values.bottom-values.r) throw fallback;
+                if (product) { filters.push({a}); continue; }
+                const arg = args.shift();
+                if (arg?.length !== 1) throw fallback;
+                const token = arg[0].token;
+                const match = /^(>=|<=|<>|=|>|<)?([+-]?(?:\d+\.?\d*|\.\d+))$/.exec(token.String ?? token.Number);
+                if (!match) throw fallback;
+                filters.push({a,op:match[1] || "=",target:decimal(match[2])});
+            }
+            let total = 0n, count = 0n;
+            const rows = Math.min(values.bottom,values.sheet.last)-values.r+1;
+            if (rows*(values.right-values.c+1) > budget) throw fallback;
+            for (let i=0;i<rows;i++) for (let j=0;j<=values.right-values.c;j++) {
+                let n = input(values.sheet,values.r+i,values.c+j,true);
+                if (n === null) continue;
+                for (const {a,op,target} of filters) {
+                    const k = input(a.sheet,a.r+i,a.c+j,true);
+                    if (product) { n = divide(n*(k ?? 0n),unit); continue; }
+                    if (k === null) throw fallback;
+                    if (!({"=":k===target,"<>":k!==target,">":k>target,">=":k>=target,"<":k<target,"<=":k<=target})[op]) {
+                        n = null;
+                        break;
+                    }
+                }
+                if (n !== null) { total += n; count++; }
+            }
+            return name.startsWith("AVERAGE") ? divide(total,count) : total;
+        }
+        function atom() {
+            let sign = 1n;
+            while (peek()?.Addition) if (tokens[pos++].token.Addition === "Minus") sign = -sign;
+            const item = tokens[pos++], t = item?.token;
+            let n;
+            if (t?.Number !== undefined) n = decimal(chars.slice(item.start,item.end).join(""));
+            else if (t?.Reference) {
+                const a = reference(t,cell.sheet,book.sheets);
+                n = input(a.sheet,a.r,a.c,false);
+            } else if (t === "LeftParenthesis") {
+                n = sum();
+                requireToken("RightParenthesis");
+            } else if (t?.Ident && /^(SUM|AVERAGE|PRODUCT)$/i.test(t.Ident)) n = aggregate(t.Ident.toUpperCase());
+            else if (t?.Ident && /^(SUMPRODUCT|SUMIFS?|AVERAGEIFS?)$/i.test(t.Ident)) n = ranged(t.Ident.toUpperCase());
+            else throw fallback;
+            while (peek() === "Percent") { pos++; n = divide(n,100n); }
+            return sign*n;
+        }
+        function product() {
+            let n = atom();
+            while (peek()?.Product) {
+                const op = tokens[pos++].token.Product, rhs = atom();
+                n = op === "Times" ? divide(n*rhs,unit) : divide(n*unit,rhs);
+                if (n >= limit || n <= -limit) throw fallback;
+            }
+            return n;
+        }
+        function sum() {
+            let n = product();
+            while (peek()?.Addition) {
+                const sign = tokens[pos++].token.Addition === "Minus" ? -1n : 1n;
+                n += sign*product();
+            }
+            return n;
+        }
+        const n = sum();
+        if (pos !== tokens.length || n >= limit || n <= -limit) throw fallback;
+        cell.exact = n;
+        return n;
+    }
+    function asNumber(n) {
+        const text = String(Number(String(n)+"e-30"));
+        if (decimal(text) !== n) throw fallback;
+        return text;
+    }
+    function replaceBranch(cell) {
+        // Leave the predicate and branch selection to the engine. Only fold
+        // pure numeric expressions, never a bare reference or a text branch.
+        const tokens = getTokens(cell.expression);
+        const {args,end} = argumentsOf(tokens,1);
+        if (end !== tokens.length-1 || args.length !== 3) throw fallback;
+        const chars = Array.from(cell.expression);
+        let changed = false;
+        for (const arg of args.slice(1).reverse()) {
+            if (arg.length < 3) continue;
+            const start = arg[0].start, stop = arg[arg.length-1].end;
+            const expression = chars.slice(start,stop).join("");
+            try {
+                const text = asNumber(evaluate({...cell,expression,exact:undefined}));
+                chars.splice(start,stop-start,text);
+                changed = true;
+            } catch (err) { if (err !== fallback) throw err; }
+        }
+        if (!changed) throw fallback;
+        return chars.join("");
+    }
+    const changes = [];
+    for (const cell of cells) {
+        if (budget <= 0) break;
+        if (!cell.expression || !/[.+\-*/%]|SUM|AVERAGE|PRODUCT/i.test(cell.expression)) continue;
+        try {
+            if (observed.some(a=>a.sheet===cell.sheet && overlaps(a,cell))) continue;
+            const text = /^IF\(/i.test(cell.expression) ? replaceBranch(cell) : asNumber(evaluate(cell));
+            if (text !== cell.expression) changes.push([cell,text]);
+        } catch (err) {
+            if (err !== fallback && !(err instanceof RangeError)) throw err;
+        }
+    }
+    if (!changes.length) return;
+    model.pauseEvaluation();
+    for (const [cell,text] of changes) model.setUserInput(...cell.at,"="+text);
+    model.resumeEvaluation();
+    model.evaluate();
+}
+
+function calculateWorkbook(bytes,context,timezone,literal) {
     const input = JSON.parse(context);
     const model = Model.fromXlsx(bytes,"coffice","en",timezone,"en");
     try {
         const book = {sheets:new Map(), names:new Map(), tables:new Map()};
         const cells = [];
         const properties = model.getWorksheetsProperties();
-        for (const sheet of input) {
+        for (const [index,sheet] of input.entries()) {
+            sheet.inputIndex = index;
             sheet.index = properties.findIndex(p=>p.name === sheet.name);
             if (sheet.index < 0) throw Error("计算引擎无法读取工作表 " + sheet.name);
             book.sheets.set(sheet.name.toUpperCase(),sheet);
@@ -294,6 +511,7 @@ function calculateWorkbook(bytes,context,timezone) {
                 const source = rewriteTotals(expanded,cell,book.sheets);
                 if (/\bAGGREGATE\s*\(/i.test(expanded)) cell.aggregate = expanded;
                 inspectFormula(source,cell,book);
+                cell.expression = source;
                 // An imported scalar formula can have implicit intersection (@).
                 // Re-enter array expressions only in the temporary model to allow spills.
                 if (cell.kind !== "fixed" && (source !== raw || dynamicFunction.test(source) ||
@@ -324,12 +542,14 @@ function calculateWorkbook(bytes,context,timezone) {
             for (const cell of aggregatesToCheck) {
                 try {
                     const next = rewriteTotals(cell.aggregate,cell,book.sheets);
+                    cell.expression = next;
                     model.setUserInput(...cell.at,"="+next);
                 } catch (error) { cell.blocked = error.message || String(error); }
             }
             model.resumeEvaluation();
             model.evaluate();
         }
+        decimalCorrections(model,book,cells,literal);
         const ordinaryErrors = new Set(["#DIV/0!","#N/A","#NULL!","#NUM!","#REF!","#VALUE!","#SPILL!","#CALC!"]);
         for (const cell of cells) {
             try {

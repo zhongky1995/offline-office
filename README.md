@@ -7,14 +7,14 @@
 <p align="center">在 Mac 上离线处理 Word、Excel、PowerPoint 和 PDF。改完按 <kbd>⌘</kbd> <kbd>S</kbd>，保存回原文件。</p>
 
 <p align="center">
-  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.1/coffice-0.6.1-macOS-universal.dmg"><strong>下载 coffice 0.6.1 通用版 DMG（5.2 MB）</strong></a>
-  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.1">发布说明与校验值</a>
+  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.2/coffice-0.6.2-macOS-universal.dmg"><strong>下载 coffice 0.6.2 通用版 DMG（5.2 MB）</strong></a>
+  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.2">发布说明与校验值</a>
   · <a href="https://github.com/zhongky1995/offline-office/issues">反馈问题</a>
 </p>
 
 <p align="center">macOS 13+ · Apple 芯片和 Intel · 无需账号 · 无需安装 LibreOffice</p>
 
-**0.6.1 修复 Excel 公式重算。** 修复了两类可能导致重算失败的问题，包括用 `&` 拼接中文文本，以及部分文件在存储公式时额外保留了开头的 `=`。保存前会检查改动过的 XML 部件，检查失败时保留原文件。欢迎页和文档窗口左下角会显示运行版本。
+**0.6.2 改进 Excel 小数计算。** 常见加减、求和和部分条件汇总会按十进制复算。例如，`=0.1+0.2` 得到 `0.3`。如果旧表仍显示多余的小数位，点窗口底部的「重算公式」，核对后按 **⌘S** 保存。
 
 **Word 合同审阅**　打开带修订的 `.docx`，即可查看改动、逐条接受或拒绝、回复批注。收到两份没有修订标记的合同，也可以对比正文，另存一份红线版。
 
@@ -26,19 +26,19 @@
 
 ## 安装与升级
 
-1. [下载 coffice 0.6.1 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.1/coffice-0.6.1-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
+1. [下载 coffice 0.6.2 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.2/coffice-0.6.2-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
 2. 升级前先确认文档已保存，按 **⌘Q** 完全退出旧版 coffice。打开 DMG，将 **coffice.app** 拖到 **Applications（应用程序）**。Finder 询问时选择「替换」。
-3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.1**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存到原文件。
+3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.2**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存到原文件。
 
 > **首次打开**　应用使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256，再参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
 
 <details>
 <summary>如何核对下载文件，或从「本地文档」升级</summary>
 
-若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.1 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.1)上的 SHA-256 比对。若不一致，请勿安装。
+若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.2 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.2)上的 SHA-256 比对。若不一致，请勿安装。
 
 ```sh
-shasum -a 256 ~/Downloads/coffice-0.6.1-macOS-universal.dmg
+shasum -a 256 ~/Downloads/coffice-0.6.2-macOS-universal.dmg
 ```
 
 从「本地文档」升级时，Finder 不会自动替换旧文件名。确认新版工作正常后，可将「应用程序」中的 `本地文档.app` 移到废纸篓。原有文档无需导入或转换。
@@ -121,6 +121,8 @@ shasum -a 256 ~/Downloads/coffice-0.6.1-macOS-universal.dmg
 | 计算表内行金额、汇总整列 | 在已有 Excel 表内输入 `=[@数量]*[@单价]`，在表外输入 `=SUM(报价表[金额])`。表名、列名须与文件一致 |
 
 **动态数组**会从公式格向右或向下展开。若公式写在 H2，可用 `=ROWS(H2#)` 统计结果行数。修改左上角的公式即可更新整片结果。若出现 `#SPILL!`，先检查展开区域是否被占用。
+
+**小数精度**　coffice 会复算常见的有限小数四则运算、百分比、`SUM`、`AVERAGE` 和部分条件汇总。原公式保持不变，结果不会统一舍入到两位小数。`1/3` 等除不尽的结果仍使用近似值，复杂表达式也可能有浮点尾差。若每一行都要按分结算，可在对应公式中使用 `=ROUND(B2*C2, 2)`。
 
 **怎么核对结果**　打开文件时先显示上次保存的值。点底部「重算公式」即可刷新，编辑数据或更改筛选后也会自动重算。若出现「待核查」，点开列表，再点工作表名和单元格地址可跳到对应位置。
 

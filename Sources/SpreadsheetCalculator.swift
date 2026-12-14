@@ -63,7 +63,8 @@ final class SpreadsheetCalculator {
         let context = try worksheets.map { try original.calculationContext($0.0, grid: $0.1, formulas: $0.2) }
         let payload = try JSONSerialization.data(withJSONObject: context)
         let (result, issues) = try runtime.calculate(Data(contentsOf: input, options: .mappedIfSafe),
-                                                      context: String(decoding: payload, as: UTF8.self))
+                                                      context: String(decoding: payload, as: UTF8.self),
+                                                      grids: worksheets.map { $0.1 })
         let reports = Dictionary(grouping: issues, by: \.sheet)
         let output = folder.appendingPathComponent("results.xlsx")
         try result.write(to: output)
@@ -123,8 +124,15 @@ private final class IronCalcRuntime {
         _ = try call("loadCalculationModule", [Self.makeBytes(module, in: js)])
     }
 
-    func calculate(_ workbook: Data, context: String) throws -> (Data, [FormulaIssue]) {
-        let result = try call("calculateWorkbook", [Self.makeBytes(workbook, in: js), context, TimeZone.current.identifier])
+    func calculate(_ workbook: Data, context: String, grids: [Worksheet]) throws -> (Data, [FormulaIssue]) {
+        // Read original decimal literals on demand. IronCalc's display strings
+        // can be rounded and duplicating every sheet in JSON is expensive.
+        let literal: @convention(block) (Int32, Int32, Int32) -> String = { index, row, column in
+            guard grids.indices.contains(Int(index)) else { return "?" }
+            return grids[Int(index)].display(CellAddress(row: Int(row), column: Int(column)))
+        }
+        let result = try call("calculateWorkbook", [Self.makeBytes(workbook, in: js), context,
+                                                      TimeZone.current.identifier, literal])
         guard let bytes = result.forProperty("bytes"), let data = Self.readBytes(bytes, in: js), !data.isEmpty,
               let report = result.forProperty("report")?.toString() else {
             throw OfficeError("计算引擎没有返回工作簿结果。")
