@@ -186,10 +186,43 @@ final class Workbook {
         return count
     }
 
+    // A snapshot of workbook-local style IDs, never the source cells or their values.
+    struct FormatPattern {
+        fileprivate weak var owner: Workbook?
+        fileprivate let ids: [[Int]]
+        let label: String
+
+        func destination(_ selection: GridSelection) throws -> GridSelection {
+            if selection.multiple { return selection }
+            let start = selection.first
+            let end = CellAddress(row: start.row + ids.count - 1, column: start.column + ids[0].count - 1)
+            guard end.row <= CellAddress.maxRow, end.column <= CellAddress.maxColumn else {
+                throw OfficeError("格式刷超出工作表边界。请重新选择起点。")
+            }
+            return GridSelection(start, end)
+        }
+
+        func style(row: Int, column: Int) -> Int {
+            let line = ids[row % ids.count]
+            return line[column % line.count]
+        }
+    }
+
+    func copyFormat(_ selection: GridSelection, sheet index: Int) throws -> FormatPattern {
+        let grid = try worksheet(index)
+        let ids = try selection.visible(in: grid).map { $0.map(grid.styleIndex) }
+        guard ids.first?.isEmpty == false else { throw OfficeError("请选择可见的单元格。") }
+        return FormatPattern(owner: self, ids: ids, label: sheets[index].name + "!" + selection.label)
+    }
+
     func format(_ selection: GridSelection, sheet index: Int, change: SheetFormat) throws -> Int {
         let grid = try worksheet(index)
         guard grid.canResize else { throw OfficeError("工作表受保护或工作簿已签名。") }
         let cells = try selection.visible(in: grid)
+        if case .paint(let pattern) = change {
+            guard pattern.owner === self else { throw OfficeError("请在当前工作簿中重新选择格式。") }
+            if stylePath == nil { return 0 }
+        }
         var parts = styleUpdates
         let path: String
         let original: XMLDocument
@@ -221,16 +254,18 @@ final class Workbook {
         }
         let editor = try SheetStyleEditor(original, change: change)
         var edits: [(CellAddress, Int)] = []
-        for row in cells {
-            for address in row {
+        for (y, row) in cells.enumerated() {
+            for (x, address) in row.enumerated() {
                 let old = grid.styleIndex(address)
-                let next = try editor.index(for: old, address: address, in: selection)
+                let next = try editor.index(for: old, address: address, in: selection, row: y, column: x)
                 if next != old { edits.append((address, next)) }
             }
         }
         guard !edits.isEmpty else { return 0 }
-        styleUpdates = parts
-        installStyles(editor.document, path: path)
+        if editor.addedRecords {
+            styleUpdates = parts
+            installStyles(editor.document, path: path)
+        }
         for (address, id) in edits { grid.setStyle(id, at: address) }
         changed.insert(sheets[index].path)
         return edits.count

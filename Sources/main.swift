@@ -1,9 +1,9 @@
 import AppKit
-import SwiftUI
 
-final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
-    private let workspace = Workspace()
-    private var window: NSWindow?
+final class OfficeApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    private let documents = DocumentWindows()
+    private var window: DocumentWindow? { documents.current }
+    private var workspace: Workspace? { window?.workspace }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
@@ -42,44 +42,42 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
 
         let view = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
+        add("专注查看", #selector(toggleFocus), "f", to: viewMenu, modifiers: [.command, .shift])
+        add("隐藏工具栏", #selector(toggleToolbar), "t", to: viewMenu, modifiers: [.command, .option])
+        add("隐藏右侧栏", #selector(toggleInspector), "s", to: viewMenu, modifiers: [.command, .option])
+        viewMenu.addItem(.separator())
         add("放大", #selector(zoomIn), "=", to: viewMenu)
         add("缩小", #selector(zoomOut), "-", to: viewMenu)
         add("原始大小", #selector(actualSize), "0", to: viewMenu)
         viewMenu.addItem(.separator())
         add("适合整页", #selector(fitPage), "", to: viewMenu)
         add("适合页宽", #selector(fitWidth), "", to: viewMenu)
+        viewMenu.addItem(.separator())
+        add("进入全屏", #selector(toggleWindowFullScreen), "f", to: viewMenu, modifiers: [.command, .control])
         view.submenu = viewMenu
         menu.addItem(view)
+        let windows = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        add("与上一份文档左右并排", #selector(tileDocuments), "2", to: windowMenu, modifiers: [.command, .control])
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "全部移到前面", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        windows.submenu = windowMenu
+        menu.addItem(windows)
         NSApp.mainMenu = menu
+        NSApp.windowsMenu = windowMenu
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        displayWindow()
+        if documents.windows.isEmpty { documents.showWindow() }
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func displayWindow() {
-        if let window {
-            window.makeKeyAndOrderFront(nil)
-            return
-        }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1090, height: 694),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.contentView = NSHostingView(rootView: WorkspaceView(workspace: workspace))
-        window.title = workspace.url?.lastPathComponent ?? Workspace.appName
-        window.contentMinSize = NSSize(width: 800, height: 500)
-        window.tabbingMode = .disallowed
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        window.center()
-        workspace.window = window
-        self.window = window
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    private func add(_ title: String, _ action: Selector, _ shortcut: String, to menu: NSMenu) {
+    private func add(_ title: String, _ action: Selector, _ shortcut: String, to menu: NSMenu,
+                     modifiers: NSEvent.ModifierFlags = .command) {
         let item = menu.addItem(withTitle: title, action: action, keyEquivalent: shortcut)
+        if modifiers != .command { item.keyEquivalentModifierMask = modifiers }
         item.target = self
     }
 
@@ -89,29 +87,54 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         return view.undoManager
     }
     @objc private func undoEdit() {
-        if let fieldUndo { fieldUndo.undo() } else { workspace.undo() }
+        if let fieldUndo { fieldUndo.undo() } else { workspace?.undo() }
     }
     @objc private func redoEdit() {
-        if let fieldUndo { fieldUndo.redo() } else { workspace.undo(true) }
+        if let fieldUndo { fieldUndo.redo() } else { workspace?.undo(true) }
     }
-    @objc private func openFile() { displayWindow(); workspace.chooseFile() }
-    @objc private func saveFile() { workspace.save() }
-    @objc private func closeFile() { workspace.closeFile() }
-    @objc private func findDocument() { workspace.openFind() }
-    @objc private func findNext() { workspace.find() }
-    @objc private func findPrevious() { workspace.find(-1) }
-    @objc private func zoomIn() { workspace.changeZoom(1) }
-    @objc private func zoomOut() { workspace.changeZoom(-1) }
-    @objc private func actualSize() { workspace.fitZoom(.manual) }
-    @objc private func fitPage() { workspace.fitZoom(.page) }
-    @objc private func fitWidth() { workspace.fitZoom(.width) }
+    @objc private func openFile() { documents.chooseFiles() }
+    @objc private func saveFile() { workspace?.save() }
+    @objc private func closeFile() { window?.performClose(nil) }
+    @objc private func findDocument() { workspace?.openFind() }
+    @objc private func findNext() { workspace?.find() }
+    @objc private func findPrevious() { workspace?.find(-1) }
+    @objc private func toggleInspector() { workspace?.toggleInspector() }
+    @objc private func toggleToolbar() { workspace?.toggleToolbar() }
+    @objc private func toggleFocus() { workspace?.toggleFocus() }
+    @objc private func toggleWindowFullScreen() { window?.toggleFullScreen(nil) }
+
+    @objc private func tileDocuments() { documents.tile() }
+
+    @objc private func zoomIn() { workspace?.changeZoom(1) }
+    @objc private func zoomOut() { workspace?.changeZoom(-1) }
+    @objc private func actualSize() { workspace?.fitZoom(.manual) }
+    @objc private func fitPage() { workspace?.fitZoom(.page) }
+    @objc private func fitWidth() { workspace?.fitZoom(.width) }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
-        case #selector(undoEdit): return fieldUndo?.canUndo ?? workspace.canUndo
-        case #selector(redoEdit): return fieldUndo?.canRedo ?? workspace.canRedo
+        case #selector(openFile): return true
+        case #selector(tileDocuments): return documents.canTile
+        case #selector(undoEdit): return fieldUndo?.canUndo ?? workspace?.canUndo ?? false
+        case #selector(redoEdit): return fieldUndo?.canRedo ?? workspace?.canRedo ?? false
+        default: break
+        }
+        guard let workspace else { return false }
+        switch menuItem.action {
+        case #selector(toggleFocus):
+            menuItem.title = workspace.isFocused ? "退出专注查看" : "专注查看"
+            return workspace.editor != nil
+        case #selector(toggleToolbar):
+            menuItem.title = workspace.panels.toolbar ? "隐藏工具栏" : "显示工具栏"
+            return workspace.editor != nil
+        case #selector(toggleInspector):
+            menuItem.title = workspace.inspectorVisible ? "隐藏右侧栏" : "显示右侧栏"
+            return workspace.canToggleInspector
+        case #selector(toggleWindowFullScreen):
+            menuItem.title = window?.styleMask.contains(.fullScreen) == true ? "退出全屏" : "进入全屏"
+            return window?.isVisible == true
         case #selector(saveFile): return workspace.isDirty
-        case #selector(closeFile): return workspace.url != nil
+        case #selector(closeFile): return true
         case #selector(findDocument): return workspace.canSearch
         case #selector(findNext), #selector(findPrevious):
             return workspace.canSearch && workspace.showFind && !workspace.findText.isEmpty && !workspace.findScanning
@@ -122,23 +145,16 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        displayWindow()
-        if let url = urls.first { workspace.open(url) }
+        documents.open(urls)
     }
 
     func applicationShouldHandleReopen(_ application: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        displayWindow()
-        return true
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard workspace.finishCurrent() else { return false }
-        workspace.closeFileWithoutPrompt()
+        documents.showWindow()
         return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        workspace.finishCurrent() ? .terminateNow : .terminateCancel
+        documents.confirmQuit() ? .terminateNow : .terminateCancel
     }
 }
 

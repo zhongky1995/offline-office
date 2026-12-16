@@ -27,7 +27,7 @@ enum SheetFormat {
 
     case family(String), size(Int), bold(Bool), italic(Bool), underline(Bool)
     case textColor(String?), fill(String?), horizontal(String), vertical(String), wrap(Bool)
-    case border(Border), number(Number)
+    case border(Border), number(Number), paint(Workbook.FormatPattern)
 }
 
 // Work on a separate stylesheet. Never mutate an xf or component that may be
@@ -39,6 +39,8 @@ final class SheetStyleEditor {
     private var records: [String: [XMLElement]] = [:]
     private var ids: [String: [String: Int]] = [:]
     private var cache: [Int: Int] = [:]
+    private var paintCache: [Int: [Int: Int]] = [:]
+    private(set) var addedRecords = false
     private var numberCache: [Int: [Int: Int]] = [:]
     private let change: SheetFormat
     private let sides = ["left", "right", "top", "bottom"]
@@ -88,6 +90,7 @@ final class SheetStyleEditor {
         guard let parent = root.child(group), next < 65_000 else { throw OfficeError("样式表缺少必要的定义或样式过多。") }
         parent.insert(node, before: parent.child("extLst"))
         parent.setAttr("count", String(next + 1))
+        addedRecords = true
         records[group, default: []].append(node)
         ids[group, default: [:]][key] = next
         return next
@@ -120,7 +123,43 @@ final class SheetStyleEditor {
         return id
     }
 
-    func index(for old: Int, address: CellAddress, in selection: GridSelection) throws -> Int {
+    private func paintedIndex(from source: Int, onto old: Int) throws -> Int {
+        if source == old { return old }
+        if let result = paintCache[source]?[old] { return result }
+        let style = try record("cellXfs", source)
+        let target = try record("cellXfs", old)
+        // Keep destination protection, quote prefix, pivot flags and extensions.
+        // Most pairs can share the existing xf without rewriting styles.xml.
+        let sameBase = style.attr("xfId") == target.attr("xfId")
+        let flags = ["applyProtection", "quotePrefix", "pivotButton"]
+        if sameBase && flags.allSatisfy({ style.attr($0) == target.attr($0) }),
+           style.child("protection")?.xmlString == target.child("protection")?.xmlString,
+           style.child("extLst") == nil, target.child("extLst") == nil {
+            paintCache[source, default: [:]][old] = source
+            return source
+        }
+        let xf = target.copy() as! XMLElement
+        let base = style.attr("xfId").flatMap(Int.init).flatMap { masters.indices.contains($0) ? masters[$0] : nil }
+        for (name, flag) in [("fontId", "applyFont"), ("fillId", "applyFill"),
+                             ("borderId", "applyBorder"), ("numFmtId", "applyNumberFormat")] {
+            let value = style.attr(flag) == "0" ? nil : style.attr(name)
+            xf.setAttr(name, value ?? base?.attr(name) ?? "0")
+            xf.setAttr(flag, "1")
+        }
+        xf.child("alignment")?.detach()
+        let alignment = style.attr("applyAlignment") == "0" ? nil : style.child("alignment")
+        let resolved = alignment ?? base?.child("alignment")
+        xf.insert((resolved?.copy() as? XMLElement) ?? xf.newChild("alignment"), before: xf.elements.first)
+        xf.setAttr("applyAlignment", "1")
+        let result = try intern("cellXfs", xf)
+        paintCache[source, default: [:]][old] = result
+        return result
+    }
+
+    func index(for old: Int, address: CellAddress, in selection: GridSelection, row: Int, column: Int) throws -> Int {
+        if case .paint(let pattern) = change {
+            return try paintedIndex(from: pattern.style(row: row, column: column), onto: old)
+        }
         var mask = 0
         if case .border(let mode) = change {
             switch mode {

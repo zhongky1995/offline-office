@@ -4,6 +4,20 @@ import UniformTypeIdentifiers
 
 private let accent = Color(red: 0.08, green: 0.43, blue: 0.37)
 
+private struct AdaptiveToolbar: ViewModifier {
+    let narrow: Bool
+
+    func body(content: Content) -> some View {
+        if narrow {
+            ScrollView(.horizontal, showsIndicators: false) {
+                content.fixedSize(horizontal: true, vertical: false)
+            }.fixedSize(horizontal: false, vertical: true)
+        } else {
+            content
+        }
+    }
+}
+
 struct WorkspaceView: View {
     @ObservedObject var workspace: Workspace
     @FocusState private var findFocused: Bool
@@ -22,15 +36,20 @@ struct WorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let editor = workspace.editor {
-                documentToolbar(for: editor)
-                Divider()
-                if workspace.showingGrid {
-                    SheetFormatBar(workspace: workspace)
+                if workspace.panels.toolbar {
+                    documentToolbar(for: editor)
+                        .modifier(AdaptiveToolbar(narrow: workspace.narrowWindow))
                     Divider()
-                }
-                if workspace.canReplaceWord {
-                    wordFormatting
-                    Divider()
+                    if workspace.showingGrid {
+                        SheetFormatBar(workspace: workspace)
+                            .modifier(AdaptiveToolbar(narrow: workspace.narrowWindow))
+                        Divider()
+                    }
+                    if workspace.canReplaceWord {
+                        wordFormatting
+                            .modifier(AdaptiveToolbar(narrow: workspace.narrowWindow))
+                        Divider()
+                    }
                 }
                 if workspace.showFind, workspace.canSearch {
                     findBar
@@ -48,11 +67,18 @@ struct WorkspaceView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .tint(accent)
-        .frame(minWidth: 800, minHeight: 500)
+        .frame(minWidth: 560, minHeight: 500)
         .onDrop(of: [.fileURL], isTargeted: nil) { items in
-            guard let item = items.first else { return false }
-            _ = item.loadObject(ofClass: URL.self) { url, _ in
-                if let url { DispatchQueue.main.async { workspace.open(url) } }
+            guard !items.isEmpty else { return false }
+            Task { @MainActor in
+                var urls: [URL] = []
+                for item in items {
+                    let url: URL? = await withCheckedContinuation { continuation in
+                        _ = item.loadObject(ofClass: URL.self) { url, _ in continuation.resume(returning: url) }
+                    }
+                    if let url { urls.append(url) }
+                }
+                workspace.requestOpen(urls)
             }
             return true
         }
@@ -101,6 +127,26 @@ struct WorkspaceView: View {
                 .disabled(!workspace.canUndo).help("撤销（⌘Z）").accessibilityLabel("撤销")
             Button { workspace.undo(true) } label: { Image(systemName: "arrow.uturn.forward") }
                 .disabled(!workspace.canRedo).help("重做（⇧⌘Z）").accessibilityLabel("重做")
+            if workspace.showingGrid {
+                let painter = workspace.formatPainter
+                Button {
+                    let event = NSApp.currentEvent
+                    let doubleClick = event?.type == .leftMouseUp && event?.clickCount == 2
+                    workspace.toggleFormatPainter(continuous: doubleClick || event?.modifierFlags.contains(.shift) == true)
+                } label: {
+                    Label(painter?.continuous == true ? "连续刷" : "格式刷",
+                          systemImage: painter == nil ? "paintbrush" : "paintbrush.fill")
+                        .foregroundStyle(painter == nil ? Color.primary : accent)
+                }
+                .background(painter == nil ? Color.clear : accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+                .fixedSize()
+                .disabled(workspace.sheet?.canResize != true && painter == nil)
+                .help("单击刷一次，双击或按住 ⇧ 点击可连续刷。点击或拖选目标区域，按 Esc 退出。")
+                .contextMenu {
+                    Button("连续格式刷") { workspace.toggleFormatPainter(continuous: true) }
+                    if painter != nil { Button("取消格式刷") { workspace.cancelFormatPainter() } }
+                }
+            }
             Spacer()
             switch editor {
             case .word:
@@ -165,7 +211,7 @@ struct WorkspaceView: View {
                     .help("先选择 PDF 上的文字")
                 Button { workspace.note() } label: { Label("批注", systemImage: "note.text") }
                     .disabled(!pdf.canComment)
-                Button { workspace.showPDFNotes.toggle() } label: {
+                Button { workspace.toggleInspector() } label: {
                     Image(systemName: "list.bullet.rectangle")
                 }
                 .accessibilityLabel("批注列表").help("批注列表")
@@ -225,20 +271,20 @@ struct WorkspaceView: View {
         case .word:
             if let canvas = workspace.wordCanvas {
                 HStack(spacing: 0) {
-                    if workspace.showNavigation {
+                    if workspace.panels.navigation {
                         PaperNavigation(workspace: workspace, canvas: canvas)
                         Divider()
                     }
                     WordPaper(canvas: canvas).id(ObjectIdentifier(canvas))
                         .overlay { if workspace.wordPageCount == 0 { ProgressView("正在排版…") } }
-                    if workspace.showReview {
+                    if workspace.inspectorVisible {
                         Divider()
                         ReviewSidebar(workspace:workspace)
                     }
                 }
             } else {
                 HStack(spacing: 0) {
-                    if workspace.showNavigation, let view = workspace.pdfView {
+                    if workspace.panels.navigation, let view = workspace.pdfView {
                         WordNavigation(workspace: workspace, view: view)
                         Divider()
                     }
@@ -249,7 +295,7 @@ struct WorkspaceView: View {
         case .pdf(let pdf):
             HStack(spacing: 0) {
                 PDFCanvas(document: pdf.document, workspace: workspace).id(pdf.url)
-                if workspace.showPDFNotes {
+                if workspace.inspectorVisible {
                     Divider()
                     VStack(alignment: .leading, spacing: 12) {
                         Text("批注列表").font(.system(size: 19, weight: .semibold))
@@ -331,18 +377,86 @@ struct WorkspaceView: View {
         DispatchQueue.main.async { findFocused = workspace.showFind }
     }
 
+    @ViewBuilder private var compactNavigation: some View {
+        if case .workbook(let book) = workspace.editor, !workspace.panels.toolbar {
+            Picker("工作表", selection: Binding(get: { workspace.index }, set: workspace.selectSheet)) {
+                ForEach(book.sheets.indices, id: \.self) { index in
+                    Text(book.sheets[index].name).tag(index)
+                }
+            }
+            .labelsHidden().pickerStyle(.menu).controlSize(.small)
+            .frame(maxWidth: 130).accessibilityLabel("切换工作表")
+            if workspace.showSheetLayout {
+                Button("返回网格") { workspace.toggleSheetLayout() }.fixedSize()
+            }
+        } else if case .presentation(let deck) = workspace.editor, !workspace.panels.navigation {
+            Button { workspace.selectSlide(workspace.index-1) } label: { Image(systemName: "chevron.left") }
+                .disabled(workspace.index == 0).accessibilityLabel("上一张幻灯片")
+            Text("\(workspace.index+1) / \(deck.paths.count)").monospacedDigit().fixedSize()
+            Button { workspace.selectSlide(workspace.index+1) } label: { Image(systemName: "chevron.right") }
+                .disabled(workspace.index+1 >= deck.paths.count).accessibilityLabel("下一张幻灯片")
+        }
+    }
+
+    private func panelButton(_ image: String, _ title: String, shortcut: String = "",
+                             active: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: image)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(active ? accent : Color.primary)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(Text(title))
+        .help(shortcut.isEmpty ? title : "\(title)（\(shortcut)）")
+    }
+
+    private var layoutControls: some View {
+        HStack(spacing: 4) {
+            if case .presentation = workspace.editor {
+                panelButton("sidebar.left", workspace.panels.navigation ? "隐藏幻灯片列表" : "显示幻灯片列表",
+                            active: workspace.panels.navigation, action: workspace.toggleSlideList)
+            } else if case .word = workspace.editor, !workspace.panels.toolbar {
+                panelButton("sidebar.left", workspace.panels.navigation ? "隐藏导航" : "显示导航",
+                            active: workspace.panels.navigation, action: workspace.toggleWordNavigation)
+            }
+            if workspace.canToggleInspector {
+                panelButton("sidebar.right", workspace.inspectorVisible ? "隐藏右侧栏" : "显示右侧栏",
+                            shortcut: "⌥⌘S", active: workspace.inspectorVisible, action: workspace.toggleInspector)
+            }
+            panelButton(workspace.panels.toolbar ? "chevron.up" : "chevron.down",
+                        workspace.panels.toolbar ? "隐藏工具栏" : "显示工具栏",
+                        shortcut: "⌥⌘T", action: workspace.toggleToolbar)
+            Button(action: workspace.toggleFocus) {
+                Label(workspace.isFocused ? "退出专注" : "专注",
+                      systemImage: workspace.isFocused ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(accent)
+                    .padding(.horizontal, 7).frame(height: 22)
+                    .background(accent.opacity(workspace.isFocused ? 0.15 : 0.08), in: RoundedRectangle(cornerRadius: 5))
+            }
+            .accessibilityLabel(workspace.isFocused ? "退出专注查看" : "专注查看")
+            .help(workspace.isFocused ? "恢复之前的布局（⇧⌘F）" : "收起工具栏和侧栏（⇧⌘F）")
+        }.fixedSize()
+    }
+
     private var statusBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: workspace.narrowWindow ? 5 : 8) {
             versionBadge
+                .help([workspace.message, workspace.calculationMessage].filter { !$0.isEmpty }.joined(separator: " · "))
             Divider().frame(height: 13)
-            if !workspace.message.isEmpty {
+            if let painter = workspace.formatPainter, !workspace.narrowWindow {
+                Text("\(painter.pattern.label) · 点击或拖选目标，Esc 退出")
+                    .foregroundStyle(accent).lineLimit(1).truncationMode(.middle)
+            } else if !workspace.narrowWindow && !workspace.message.isEmpty {
                 Text(workspace.message).foregroundStyle(workspace.isDirty ? .secondary : .primary)
-            } else {
+                    .lineLimit(1).help(workspace.message)
+            } else if !workspace.narrowWindow {
                 Label("本地文件", systemImage: "internaldrive").foregroundStyle(.secondary)
             }
             if workspace.showingGrid {
                 Button { workspace.refreshFormulas() } label: {
-                    Label("重算公式", systemImage: "arrow.clockwise")
+                    if workspace.narrowWindow { Image(systemName: "arrow.clockwise").accessibilityLabel("重算公式") }
+                    else { Label("重算公式", systemImage: "arrow.clockwise") }
                 }
                 .disabled(!workspace.canRefreshFormulas)
                 .help("离线重算整个工作簿，按 ⌘S 保存更新的结果")
@@ -374,7 +488,7 @@ struct WorkspaceView: View {
                     }.padding().frame(width: 360, height: 310).font(.body).lineLimit(nil)
                 }
             }
-            if !workspace.calculationMessage.isEmpty {
+            if !workspace.narrowWindow && !workspace.calculationMessage.isEmpty {
                 Divider().frame(height: 13)
                 Text(workspace.calculationMessage)
                     .foregroundStyle(.secondary)
@@ -382,6 +496,7 @@ struct WorkspaceView: View {
                     .help(workspace.calculationMessage)
             }
             Spacer()
+            compactNavigation
             if let canvas = workspace.wordCanvas {
                 Button { canvas.go(workspace.pdfPage-1) } label: { Image(systemName: "chevron.left") }
                     .disabled(workspace.pdfPage <= 1).accessibilityLabel("上一页")
@@ -400,13 +515,15 @@ struct WorkspaceView: View {
                 Divider().frame(height: 13)
                 Button { workspace.changeZoom(-1) } label: { Image(systemName: "minus.magnifyingglass") }
                     .accessibilityLabel("缩小").help("缩小（⌘−）")
-                Slider(value: Binding(
-                    get: { Double(workspace.displayedZoom) },
-                    set: { workspace.setZoom(Int($0.rounded())) }
-                ), in: workspace.zoomRange, step: 1)
-                    .controlSize(.small)
-                    .frame(width: 78)
-                    .accessibilityLabel("缩放滑块")
+                if !workspace.narrowWindow {
+                    Slider(value: Binding(
+                        get: { Double(workspace.displayedZoom) },
+                        set: { workspace.setZoom(Int($0.rounded())) }
+                    ), in: workspace.zoomRange, step: 1)
+                        .controlSize(.small)
+                        .frame(width: 78)
+                        .accessibilityLabel("缩放滑块")
+                }
                 Menu {
                     ForEach([50, 75, 100, 125, 150, 200, 300], id: \.self) { value in
                         Button("\(value)%") { workspace.setZoom(value) }
@@ -420,7 +537,7 @@ struct WorkspaceView: View {
                 .help("选择缩放比例（⌘0 回到 100%）")
                 Button { workspace.changeZoom(1) } label: { Image(systemName: "plus.magnifyingglass") }
                     .accessibilityLabel("放大").help("放大（⌘+）")
-                if workspace.canvasDocument != nil || workspace.slideCanvas != nil || workspace.wordCanvas != nil {
+                if !workspace.narrowWindow, workspace.canvasDocument != nil || workspace.slideCanvas != nil || workspace.wordCanvas != nil {
                     Divider().frame(height: 13)
                     Button("适合整页") { workspace.fitZoom(.page) }
                     Button("适合页宽") { workspace.fitZoom(.width) }
@@ -428,6 +545,8 @@ struct WorkspaceView: View {
             } else if workspace.isDirty {
                 Text("⌘S 保存到原文件").foregroundStyle(.secondary)
             }
+            Divider().frame(height: 13)
+            layoutControls
         }
         .buttonStyle(.borderless)
         .font(.system(size: 11))
@@ -445,56 +564,59 @@ private struct WorkbookView: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Picker("工作表", selection: Binding(get: { workspace.index }, set: workspace.selectSheet)) {
-                        ForEach(workbook.sheets.indices, id: \.self) { index in
-                            Text(workbook.sheets[index].name).tag(index)
+                if workspace.panels.toolbar {
+                    HStack(spacing: 8) {
+                        Picker("工作表", selection: Binding(get: { workspace.index }, set: workspace.selectSheet)) {
+                            ForEach(workbook.sheets.indices, id: \.self) { index in
+                                Text(workbook.sheets[index].name).tag(index)
+                            }
+                        }
+                        .frame(maxWidth: 180)
+                        Button { workspace.toggleSheetLayout() } label: {
+                            Label(workspace.showSheetLayout ? "返回网格" : "版式预览",
+                                  systemImage: workspace.showSheetLayout ? "tablecells" : "doc.richtext")
+                        }
+                        Button { workspace.openSheetFilter() } label: {
+                            Label("筛选…", systemImage: workspace.sheet?.hasValueFilters == true
+                                  ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        }
+                        .disabled(workspace.showSheetLayout)
+                        .popover(isPresented: $workspace.showSheetFilter, arrowEdge: .bottom) {
+                            if let options = workspace.filterOptions { WorksheetFilterView(workspace: workspace, options: options) }
+                        }
+                        if !workspace.showSheetLayout {
+                            Menu("排序与行列") {
+                                Button("按 " + CellAddress.letters(workspace.address.column) + " 列排序…") { workspace.showSort = true }
+                                Divider()
+                                Button("在上方插入行") { workspace.changeSheet(.rows(workspace.address.row, 1)) }
+                                Button("在下方插入行") { workspace.changeSheet(.rows(workspace.address.row + 1, 1)) }
+                                Button("在左侧插入列") { workspace.changeSheet(.columns(workspace.address.column, 1)) }
+                                Button("在右侧插入列") { workspace.changeSheet(.columns(workspace.address.column + 1, 1)) }
+                                Divider()
+                                Button("删除第 \(workspace.address.row) 行") { workspace.changeSheet(.rows(workspace.address.row, -1)) }
+                                Button("删除 \(CellAddress.letters(workspace.address.column)) 列") { workspace.changeSheet(.columns(workspace.address.column, -1)) }
+                            }
+                            .fixedSize()
+                            .disabled(workspace.sheet?.canResize != true)
+                            .sheet(isPresented: $workspace.showSort) { SortSheet(workspace: workspace) }
+                        }
+                        if !workspace.showSheetLayout, workspace.sheet?.hasValueFilters == true {
+                            Button("清除筛选") { workspace.clearSheetFilter() }
+                        }
+                        Spacer()
+                        if !workspace.showSheetLayout {
+                            TextField("例如 B12", text: $workspace.location)
+                                .onSubmit(jump)
+                                .frame(width: 70)
+                                .accessibilityLabel("单元格地址")
+                            Button("跳转", action: jump)
                         }
                     }
-                    .frame(maxWidth: 180)
-                    Button { workspace.toggleSheetLayout() } label: {
-                        Label(workspace.showSheetLayout ? "返回网格" : "版式预览",
-                              systemImage: workspace.showSheetLayout ? "tablecells" : "doc.richtext")
-                    }
-                    Button { workspace.openSheetFilter() } label: {
-                        Label("筛选…", systemImage: workspace.sheet?.hasValueFilters == true
-                              ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                    }
-                    .disabled(workspace.showSheetLayout)
-                    .popover(isPresented: $workspace.showSheetFilter, arrowEdge: .bottom) {
-                        if let options = workspace.filterOptions { WorksheetFilterView(workspace: workspace, options: options) }
-                    }
-                    if !workspace.showSheetLayout {
-                        Menu("排序与行列") {
-                            Button("按 " + CellAddress.letters(workspace.address.column) + " 列排序…") { workspace.showSort = true }
-                            Divider()
-                            Button("在上方插入行") { workspace.changeSheet(.rows(workspace.address.row, 1)) }
-                            Button("在下方插入行") { workspace.changeSheet(.rows(workspace.address.row + 1, 1)) }
-                            Button("在左侧插入列") { workspace.changeSheet(.columns(workspace.address.column, 1)) }
-                            Button("在右侧插入列") { workspace.changeSheet(.columns(workspace.address.column + 1, 1)) }
-                            Divider()
-                            Button("删除第 \(workspace.address.row) 行") { workspace.changeSheet(.rows(workspace.address.row, -1)) }
-                            Button("删除 \(CellAddress.letters(workspace.address.column)) 列") { workspace.changeSheet(.columns(workspace.address.column, -1)) }
-                        }
-                        .fixedSize()
-                        .disabled(workspace.sheet?.canResize != true)
-                        .sheet(isPresented: $workspace.showSort) { SortSheet(workspace: workspace) }
-                    }
-                    if !workspace.showSheetLayout, workspace.sheet?.hasValueFilters == true {
-                        Button("清除筛选") { workspace.clearSheetFilter() }
-                    }
-                    Spacer()
-                    if !workspace.showSheetLayout {
-                        TextField("例如 B12", text: $workspace.location)
-                            .onSubmit(jump)
-                            .frame(width: 70)
-                            .accessibilityLabel("单元格地址")
-                        Button("跳转", action: jump)
-                    }
+                    .padding(.horizontal, 13)
+                    .frame(height: 43)
+                        .modifier(AdaptiveToolbar(narrow: workspace.narrowWindow))
+                    Divider()
                 }
-                .padding(.horizontal, 13)
-                .frame(height: 43)
-                Divider()
                 if workspace.showSheetLayout {
                     if let document = workspace.preview {
                         PDFCanvas(document: document, accessibilityName: "工作表版式", workspace: workspace)
@@ -503,7 +625,7 @@ private struct WorkbookView: View {
                     }
                 } else {
                     SheetGrid(workspace: workspace)
-                    if workspace.sheet?.canResize == true {
+                    if workspace.panels.toolbar, workspace.sheet?.canResize == true {
                         Text("选中后输入覆盖 · 双击修改 · Esc 取消 · 拖右下角填充 · ⌥ 拖动重复原值")
                             .font(.caption).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -511,7 +633,7 @@ private struct WorkbookView: View {
                     }
                 }
             }
-            if workspace.showFind || !workspace.showSheetLayout {
+            if workspace.inspectorVisible {
                 Divider()
                 WorkbookSidebar(workspace: workspace)
             }
@@ -531,9 +653,9 @@ private struct WorkbookSidebar: View {
             VStack(spacing: 0) {
                 if workspace.showFind {
                     WorkbookSearchResults(workspace: workspace)
-                        .frame(height: workspace.showSheetLayout ? geometry.size.height : geometry.size.height * 0.44)
+                        .frame(height: workspace.showSheetLayout || !workspace.panels.inspector ? geometry.size.height : geometry.size.height * 0.44)
                 }
-                if !workspace.showSheetLayout {
+                if !workspace.showSheetLayout, workspace.panels.inspector {
                     if workspace.showFind { Divider() }
                     if workspace.selection.multiple {
                         VStack(alignment: .leading, spacing: 12) {
@@ -817,39 +939,41 @@ private struct PresentationView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                ScrollView {
-                    LazyVStack(spacing: 5) {
-                        ForEach(presentation.paths.indices, id: \.self) { index in
-                        Button { workspace.selectSlide(index) } label: {
-                            Text(String(index + 1))
-                                .font(.system(size: 12, weight: workspace.index == index ? .semibold : .regular, design: .monospaced))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 31)
-                                .background(workspace.index == index ? accent.opacity(0.16) : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 6))
+            if workspace.panels.navigation {
+                VStack(spacing: 0) {
+                    ScrollView {
+                        LazyVStack(spacing: 5) {
+                            ForEach(presentation.paths.indices, id: \.self) { index in
+                            Button { workspace.selectSlide(index) } label: {
+                                Text(String(index + 1))
+                                    .font(.system(size: 12, weight: workspace.index == index ? .semibold : .regular, design: .monospaced))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 31)
+                                    .background(workspace.index == index ? accent.opacity(0.16) : Color.clear,
+                                                in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("第 \(index + 1) 张幻灯片")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("第 \(index + 1) 张幻灯片")
                     }
+                        .padding(9)
+                    }
+                    Divider()
+                    HStack(spacing: 6) {
+                        Button { workspace.moveSlide(-1) } label: { Image(systemName: "arrow.up") }
+                            .disabled(workspace.index == 0 || presentation.package.signed)
+                            .accessibilityLabel("上移当前幻灯片").help("上移当前幻灯片")
+                        Button { workspace.moveSlide(1) } label: { Image(systemName: "arrow.down") }
+                            .disabled(workspace.index + 1 >= presentation.paths.count || presentation.package.signed)
+                            .accessibilityLabel("下移当前幻灯片").help("下移当前幻灯片")
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.vertical, 9)
                 }
-                    .padding(9)
-                }
+                .frame(width: 64)
+                .background(Color(nsColor: .controlBackgroundColor))
                 Divider()
-                HStack(spacing: 6) {
-                    Button { workspace.moveSlide(-1) } label: { Image(systemName: "arrow.up") }
-                        .disabled(workspace.index == 0 || presentation.package.signed)
-                        .accessibilityLabel("上移当前幻灯片").help("上移当前幻灯片")
-                    Button { workspace.moveSlide(1) } label: { Image(systemName: "arrow.down") }
-                        .disabled(workspace.index + 1 >= presentation.paths.count || presentation.package.signed)
-                        .accessibilityLabel("下移当前幻灯片").help("下移当前幻灯片")
-                }
-                .buttonStyle(.borderless)
-                .padding(.vertical, 9)
             }
-            .frame(width: 64)
-            .background(Color(nsColor: .controlBackgroundColor))
-            Divider()
             if let canvas = workspace.slideCanvas {
                 VStack(spacing: 0) {
                     SlidePaper(canvas: canvas).id(ObjectIdentifier(canvas))
@@ -857,95 +981,102 @@ private struct PresentationView: View {
                         .overlay {
                             if workspace.previewBusy { ProgressView("正在排版…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9)) }
                         }
-                    Text(workspace.hasDraft ? "请先应用或取消右侧修改" : "点文字直接编辑 · 拖图片或边框移动 · 拖控制点调整大小")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.vertical, 6)
+                    if workspace.hasDraft && !workspace.inspectorVisible {
+                        Button("显示右侧栏以处理待应用的修改", action: workspace.toggleInspector)
+                            .padding(.vertical, 5)
+                    } else if workspace.panels.toolbar || workspace.hasDraft {
+                        Text(workspace.hasDraft ? "请先应用或取消右侧修改" : "点文字直接编辑 · 拖图片或边框移动 · 拖控制点调整大小")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                    }
                 }
             } else {
                 OfficePreview(workspace: workspace, slideIndex: workspace.slidePreviewIndex)
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 12) {
-                Text("幻灯片 \(workspace.index + 1)").font(.system(size: 19, weight: .semibold))
-                if let slide = workspace.slide, !slide.pictures.isEmpty {
-                    Menu {
-                        ForEach(slide.pictures.indices, id: \.self) { position in
-                            Button("\(position + 1). \(slide.pictures[position].name)") { workspace.replaceSlideImage(position) }
-                        }
-                    } label: { Label("换图…", systemImage: "photo") }
-                    .disabled(presentation.package.signed)
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 7) {
+            if workspace.inspectorVisible {
+                Divider()
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("幻灯片 \(workspace.index + 1)").font(.system(size: 19, weight: .semibold))
+                    if let slide = workspace.slide, !slide.pictures.isEmpty {
+                        Menu {
                             ForEach(slide.pictures.indices, id: \.self) { position in
-                                Button { workspace.replaceSlideImage(position) } label: {
-                                    VStack(spacing: 4) {
-                                        if let image = workspace.slideImages[position] {
-                                            Image(nsImage: image).resizable().scaledToFit().frame(width: 60, height: 42)
-                                        } else {
-                                            Image(systemName: "photo").frame(width: 60, height: 42)
-                                        }
-                                        Text(String(position + 1)).font(.caption2)
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(presentation.package.signed)
-                                .accessibilityLabel("更换图片 \(position + 1) \(slide.pictures[position].name)")
+                                Button("\(position + 1). \(slide.pictures[position].name)") { workspace.replaceSlideImage(position) }
                             }
-                        }
-                    }
-                    .frame(height: 67)
-                }
-                if let slide = workspace.slide, !slide.runs.isEmpty {
-                    Text("文字片段").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    ScrollViewReader { scroller in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 4) {
-                                ForEach(slide.runs.indices, id: \.self) { index in
-                                    let run = slide.runs[index]
-                                    Button { workspace.selectRun(index) } label: {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text("文本框 \(run.box) · 第 \(run.paragraph) 段")
-                                                .font(.caption2).foregroundStyle(.secondary)
-                                            Text(workspace.selectedRun == index ? workspace.draftText : run.text)
-                                                .font(.callout).lineLimit(2)
+                        } label: { Label("换图…", systemImage: "photo") }
+                        .disabled(presentation.package.signed)
+                        ScrollView(.horizontal) {
+                            LazyHStack(spacing: 7) {
+                                ForEach(slide.pictures.indices, id: \.self) { position in
+                                    Button { workspace.replaceSlideImage(position) } label: {
+                                        VStack(spacing: 4) {
+                                            if let image = workspace.slideImages[position] {
+                                                Image(nsImage: image).resizable().scaledToFit().frame(width: 60, height: 42)
+                                            } else {
+                                                Image(systemName: "photo").frame(width: 60, height: 42)
+                                            }
+                                            Text(String(position + 1)).font(.caption2)
                                         }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(7)
-                                        .background(workspace.selectedRun == index ? accent.opacity(0.14) : .clear,
-                                                    in: RoundedRectangle(cornerRadius: 6))
                                     }
-                                    .id(index)
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("文字片段 \(index + 1) \(run.text)")
+                                    .buttonStyle(.bordered)
+                                    .disabled(presentation.package.signed)
+                                    .accessibilityLabel("更换图片 \(position + 1) \(slide.pictures[position].name)")
                                 }
                             }
                         }
-                        .onChange(of: workspace.selectedRun) { run in
-                            if let run { scroller.scrollTo(run) }
-                        }
+                        .frame(height: 67)
                     }
-                    if workspace.canEdit {
-                        Divider()
-                        TextField("替换文字", text: $workspace.draftText)
-                            .accessibilityLabel("替换文字")
-                            .onSubmit(workspace.applyDraft)
-                        HStack {
-                            Button("应用修改", action: workspace.applyDraft).buttonStyle(.borderedProminent)
-                                .disabled(!workspace.hasDraft)
-                            if workspace.hasDraft { Button("取消") { workspace.undo() } }
+                    if let slide = workspace.slide, !slide.runs.isEmpty {
+                        Text("文字片段").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        ScrollViewReader { scroller in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 4) {
+                                    ForEach(slide.runs.indices, id: \.self) { index in
+                                        let run = slide.runs[index]
+                                        Button { workspace.selectRun(index) } label: {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text("文本框 \(run.box) · 第 \(run.paragraph) 段")
+                                                    .font(.caption2).foregroundStyle(.secondary)
+                                                Text(workspace.selectedRun == index ? workspace.draftText : run.text)
+                                                    .font(.callout).lineLimit(2)
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(7)
+                                            .background(workspace.selectedRun == index ? accent.opacity(0.14) : .clear,
+                                                        in: RoundedRectangle(cornerRadius: 6))
+                                        }
+                                        .id(index)
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("文字片段 \(index + 1) \(run.text)")
+                                    }
+                                }
+                            }
+                            .onChange(of: workspace.selectedRun) { run in
+                                if let run { scroller.scrollTo(run) }
+                            }
                         }
-                        Text("⌘S 保存到原文件").font(.caption).foregroundStyle(.secondary)
+                        if workspace.canEdit {
+                            Divider()
+                            TextField("替换文字", text: $workspace.draftText)
+                                .accessibilityLabel("替换文字")
+                                .onSubmit(workspace.applyDraft)
+                            HStack {
+                                Button("应用修改", action: workspace.applyDraft).buttonStyle(.borderedProminent)
+                                    .disabled(!workspace.hasDraft)
+                                if workspace.hasDraft { Button("取消") { workspace.undo() } }
+                            }
+                            Text("⌘S 保存到原文件").font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("此文件带有数字签名。").font(.callout).foregroundStyle(.secondary)
+                        }
                     } else {
-                        Text("此文件带有数字签名。").font(.callout).foregroundStyle(.secondary)
+                        Text("此页没有可以直接修改的文本框。").font(.callout).foregroundStyle(.secondary)
+                        Spacer()
                     }
-                } else {
-                    Text("此页没有可以直接修改的文本框。").font(.callout).foregroundStyle(.secondary)
-                    Spacer()
                 }
+                .padding(16)
+                .frame(width: 275, alignment: .leading)
+                .background(Color(nsColor: .controlBackgroundColor))
             }
-            .padding(16)
-            .frame(width: 275, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor))
         }
     }
 }

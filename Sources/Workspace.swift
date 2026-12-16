@@ -15,7 +15,14 @@ final class Workspace: ObservableObject {
     }
 
     @Published private(set) var url: URL?
-    @Published private(set) var editor: Editor?
+    @Published private(set) var editor: Editor? {
+        didSet { cancelFormatPainter() } // Style IDs belong to one workbook revision.
+    }
+    struct FormatPainter {
+        let pattern: Workbook.FormatPattern
+        var continuous: Bool
+    }
+    @Published private(set) var formatPainter: FormatPainter?
     @Published private(set) var index = 0
     @Published private(set) var sheet: Worksheet? {
         didSet { updateGridFreeze() }
@@ -48,13 +55,87 @@ final class Workspace: ObservableObject {
     @Published private(set) var zoomPercent = 100
     @Published private(set) var gridZoomPercent = 100
     @Published private(set) var showSheetLayout = false
-    @Published var showFind = false
+    // Keep viewing preferences separate from document undo and saved content.
+    struct Panels: Equatable {
+        var toolbar = true
+        var navigation = false
+        var inspector = false
+        var find = false
+        var results = false
+    }
+
+    @Published private(set) var panels = Panels() {
+        didSet { if !panels.toolbar { cancelFormatPainter() } }
+    }
+    @Published private var beforeFocus: Panels?
+    private var beforeFullScreen: (panels: Panels, focus: Panels?)?
+    private var inFullScreen = false
+
+    var isFocused: Bool { beforeFocus != nil }
+    var showFind: Bool { panels.find }
+    var showReview: Bool {
+        get { panels.inspector }
+        set { panels.inspector = newValue }
+    }
+    var canToggleInspector: Bool {
+        switch editor {
+        case .workbook: return showingGrid || showFind
+        case .word: return canReview
+        case .presentation, .pdf: return true
+        default: return false
+        }
+    }
+    var inspectorVisible: Bool {
+        if case .workbook = editor, showFind { return panels.results }
+        return canToggleInspector && panels.inspector
+    }
+
+    func toggleInspector() {
+        guard canToggleInspector else { return }
+        if case .workbook = editor, showFind {
+            panels.results.toggle()
+        } else {
+            panels.inspector.toggle()
+        }
+    }
+
+    func toggleToolbar() { panels.toolbar.toggle() }
+    func toggleSlideList() { panels.navigation.toggle() }
+
+    func toggleFocus() {
+        guard editor != nil else { return }
+        if let prior = beforeFocus {
+            panels = prior
+            beforeFocus = nil
+        } else {
+            beforeFocus = panels
+            panels = Panels(toolbar: false)
+        }
+    }
+
+    func setFullScreen(_ active: Bool) {
+        guard active != inFullScreen else { return }
+        inFullScreen = active
+        if active {
+            enterFullScreenLayout()
+        } else if let prior = beforeFullScreen {
+            panels = prior.panels
+            beforeFocus = prior.focus
+            beforeFullScreen = nil
+        }
+    }
+
+    private func enterFullScreenLayout() {
+        guard editor != nil else { return }
+        beforeFullScreen = (panels, beforeFocus)
+        if !isFocused { toggleFocus() }
+    }
+
     @Published private(set) var findFocusRequest = 0
     @Published private(set) var findScanning = false
     @Published private(set) var findTruncated = false
     @Published private(set) var findSkippedPart = false
     @Published private(set) var findHit: DocumentSearchHit?
-    @Published var showNavigation = false
     @Published var showHeadings = false
     @Published var findText = "" {
         didSet {
@@ -71,9 +152,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var message = ""
     @Published private(set) var calculationMessage = ""
     @Published private(set) var formulaIssues: [FormulaIssue] = []
-    @Published var showPDFNotes = false
     weak var pdfView: DocumentPDFView?
-    @Published var showReview = false
     @Published var reviewFilter = ""
     @Published private(set) var reviewView: ReviewView = .markup
     @Published private(set) var reviewItems: [ReviewItem] = []
@@ -193,7 +272,8 @@ final class Workspace: ObservableObject {
             panel.message = "发现 \(diff.review.items.count) 处文字差异。沿用原稿的版式和批注，未对比格式、图片或页眉页脚。"
             guard panel.runModal() == .OK, let dest = panel.url else { return }
             try diff.writeComparison(to:dest,other:other)
-            if !isDirty { self.open(dest) }
+            if let openDocuments { openDocuments([dest]) }
+            else if !isDirty { self.open(dest) }
             else { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
             message = "已另存红线对比 · " + dest.lastPathComponent
         } catch { show(error,title:"无法生成红线对比") }
@@ -207,6 +287,8 @@ final class Workspace: ObservableObject {
     private var lastQuery: String?
     private weak var searchedDocument: PDFDocument?
     weak var window: NSWindow?
+    var openDocuments: (([URL]) -> Void)?
+    @Published var narrowWindow = false
     private var fileChanged = false { didSet { reflectState() } }
     private var baselineText = ""
     private var baselineKind = CellKind.text
@@ -299,6 +381,7 @@ final class Workspace: ObservableObject {
     var canRedo: Bool { !hasDraft && (discarded != nil || !future.isEmpty) }
 
     func undo(_ redo: Bool = false) {
+        cancelFormatPainter()
         if hasDraft {
             if !redo {
                 let previous = (draftText, draftKind)
@@ -375,7 +458,7 @@ final class Workspace: ObservableObject {
     func wordSelected(_ value: Bool) { if hasPDFSelection != value { hasPDFSelection = value } }
     func wordPagesChanged(_ count: Int) {
         wordPageCount = count
-        if showNavigation && preview == nil && !previewBusy { startPreview(.word, snapshot: word?.previewSnapshot) }
+        if panels.navigation && preview == nil && !previewBusy { startPreview(.word, snapshot: word?.previewSnapshot) }
     }
     func wordFound(_ query: String, count: Int, position: Int) {
         lastQuery = query
@@ -393,8 +476,8 @@ final class Workspace: ObservableObject {
     }
 
     func toggleWordNavigation() {
-        showNavigation.toggle()
-        if showNavigation && wordCanvas != nil && preview == nil && !previewBusy {
+        panels.navigation.toggle()
+        if panels.navigation && wordCanvas != nil && preview == nil && !previewBusy {
             startPreview(.word, snapshot: word?.previewSnapshot)
         }
     }
@@ -505,9 +588,15 @@ final class Workspace: ObservableObject {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = ["xlsx", "pptx", "xls", "ppt", "xlsm", "pptm", "docx", "doc", "ods", "odp", "pdf"].compactMap { UTType(filenameExtension: $0) }
         panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
         panel.directoryURL = url?.deletingLastPathComponent()
         panel.prompt = "打开"
-        if panel.runModal() == .OK, let url = panel.url { open(url) }
+        if panel.runModal() == .OK { requestOpen(panel.urls) }
+    }
+
+    func requestOpen(_ urls: [URL]) {
+        if let openDocuments { openDocuments(urls) }
+        else if let first = urls.first { open(first) }
     }
 
     func open(_ target: URL) {
@@ -525,6 +614,7 @@ final class Workspace: ObservableObject {
                 let workbook = try Workbook(target)
                 let first = try workbook.worksheet(0)
                 reset(to: target, editor: .workbook(workbook))
+                panels.inspector = true
                 sheet = first
                 inspectCell(CellAddress(row: nextVisibleRow(from: 1, direction: 1),
                                         column: nextVisibleColumn(from: 1, direction: 1)))
@@ -536,6 +626,8 @@ final class Workspace: ObservableObject {
                 let presentation = try Presentation(target)
                 let first = try presentation.slide(0)
                 reset(to: target, editor: .presentation(presentation))
+                panels.navigation = true
+                panels.inspector = true
                 slide = first
                 inspectRun(first.runs.isEmpty ? nil : 0)
                 updateSlideImages(presentation)
@@ -560,6 +652,7 @@ final class Workspace: ObservableObject {
                 reset(to: target, editor: .pdf(pdf))
                 if !pdf.canComment { message = "此 PDF 已加密、含签名栏或限制批注。可继续查看。" }
             }
+            if inFullScreen { enterFullScreenLayout() }
         } catch {
             show(error, title: "打开失败", detail: target.lastPathComponent)
         }
@@ -595,13 +688,13 @@ final class Workspace: ObservableObject {
         wordPageCount = 0
         exportWhenReady = false
         word = nil
-        showReview = false
         reviewFilter = ""
         reviewView = .markup
         reviewItems = []
         wordPreviewData = nil
-        showFind = false
-        showNavigation = false
+        panels = Panels()
+        beforeFocus = nil
+        beforeFullScreen = nil
         showHeadings = false
         findText = ""
         resetFind()
@@ -625,7 +718,6 @@ final class Workspace: ObservableObject {
         location = ""
         pdfPage = 1
         hasPDFSelection = false
-        showPDFNotes = false
         message = ""
         loadDraft("")
         fileChanged = false
@@ -723,6 +815,7 @@ final class Workspace: ObservableObject {
     }
 
     func typeInCell(_ text: String) {
+        cancelFormatPainter()
         guard canEdit, showingGrid else { return }
         draftKind = text == baselineText ? baselineKind :
             (text.hasPrefix("=") || (text.isEmpty && cellValue.formula != nil) ? .formula : ClipboardGrid.kind(for: text))
@@ -765,6 +858,7 @@ final class Workspace: ObservableObject {
     }
 
     func toggleSheetLayout() {
+        cancelFormatPainter()
         guard case .workbook = editor else { return }
         if showSheetLayout {
             showSheetLayout = false
@@ -830,6 +924,7 @@ final class Workspace: ObservableObject {
     }
 
     func copyCells(to clipboard: NSPasteboard = .general) {
+        cancelFormatPainter()
         do {
             try commit()
             guard let sheet else { return }
@@ -901,7 +996,48 @@ final class Workspace: ObservableObject {
         } catch { cursorWarning(error) }
     }
 
+    func cancelFormatPainter() {
+        if formatPainter != nil { formatPainter = nil }
+    }
+
+    func toggleFormatPainter(continuous: Bool = false) {
+        if formatPainter != nil {
+            if continuous { formatPainter?.continuous = true }
+            else { cancelFormatPainter() }
+            return
+        }
+        guard showingGrid, sheet?.canResize == true else { return }
+        do {
+            try commit()
+            guard case .workbook(let workbook) = editor else { return }
+            let pattern = try workbook.copyFormat(selection, sheet: index)
+            formatPainter = FormatPainter(pattern: pattern, continuous: continuous)
+        } catch { cursorWarning(error) }
+    }
+
+    func paintSelection() {
+        guard let painter = formatPainter, showingGrid, !hasDraft else { return }
+        if !painter.continuous { cancelFormatPainter() }
+        do {
+            let area = try painter.pattern.destination(selection)
+            guard !crossesColumnGap(area.columns) else { throw OfficeError("格式刷不能跨过未显示的列。") }
+            guard case .workbook(let workbook) = editor else { return }
+            let before = capture()
+            let count = try workbook.format(area, sheet: index, change: .paint(painter.pattern))
+            if !selection.multiple && area.multiple {
+                extendSelection(to: CellAddress(row: area.rows.upperBound, column: area.columns.upperBound))
+            }
+            if count > 0 {
+                markChanged("已刷入 \(count) 个单元格的格式，按 ⌘S 保存", before: before, painting: true)
+            } else { message = "目标区域的格式没有变化" }
+        } catch {
+            cancelFormatPainter()
+            cursorWarning(error)
+        }
+    }
+
     func formatCells(_ change: SheetFormat) {
+        cancelFormatPainter()
         guard showingGrid else { return }
         do {
             try commit()
@@ -994,7 +1130,8 @@ final class Workspace: ObservableObject {
         } catch { show(error, title: "无法清除筛选") }
     }
 
-    private func markChanged(_ status: String, before: HistoryItem?) {
+    private func markChanged(_ status: String, before: HistoryItem?, painting: Bool = false) {
+        if !painting { cancelFormatPainter() }
         if let before { past.append(before) }
         future.removeAll()
         discarded = nil
@@ -1502,14 +1639,17 @@ final class Workspace: ObservableObject {
     }
 
     func openFind() {
+        cancelFormatPainter()
         guard canSearch else { return }
-        showFind = true
+        panels.find = true
+        panels.results = true
         findFocusRequest += 1
     }
 
     func closeFind() {
         wordCanvas?.find("", 1)
-        showFind = false
+        panels.find = false
+        panels.results = false
         if readablePDF != nil { pdfView?.clearSelection() }
         resetFind()
     }

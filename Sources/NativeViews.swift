@@ -301,7 +301,7 @@ struct SheetGrid: NSViewRepresentable {
             if outline.superview == nil || clip.subviews.last === surface {
                 clip.addSubview(outline, positioned: .above, relativeTo: nil)
             }
-            let showsHandle = handler?.canResize == true && workspace.sheet?.intersectsMerge(workspace.selection) == false
+            let showsHandle = workspace.formatPainter == nil && handler?.canResize == true && workspace.sheet?.intersectsMerge(workspace.selection) == false
             let changed = selectionFrame != rect || outline.isHidden || outline.showsHandle != showsHandle
             selectionFrame = rect
             outline.frame = convert(rect, to: clip)
@@ -444,6 +444,10 @@ struct SheetGrid: NSViewRepresentable {
 
         override func resetCursorRects() {
             super.resetCursorRects()
+            if workspace?.formatPainter != nil {
+                addCursorRect(visibleRect, cursor: .crosshair)
+                return
+            }
             if let handle { addCursorRect(handle, cursor: .crosshair) }
             guard handler?.canResize == true, !tableColumns.isEmpty else { return }
             let pane = PaneGeometry(self)
@@ -469,7 +473,7 @@ struct SheetGrid: NSViewRepresentable {
             endFill(commit: false)
             guard finishEditing() else { return }
             let point = convert(event.locationInWindow, from: nil)
-            if let handle, handle.contains(point), let workspace, event.clickCount == 1 {
+            if let handle, handle.contains(point), let workspace, workspace.formatPainter == nil, event.clickCount == 1 {
                 window?.makeFirstResponder(self)
                 guard workspace.finishCellEdit() else { return }
                 fillSource = workspace.selection
@@ -493,13 +497,13 @@ struct SheetGrid: NSViewRepresentable {
             if row >= 0 && column > 0 {
                 window?.makeFirstResponder(self)
                 guard let workspace, let address = handler?.address(row: row, column: column) else { return }
-                if event.modifierFlags.contains(.shift), !workspace.hasDraft {
+                if workspace.formatPainter == nil, event.modifierFlags.contains(.shift), !workspace.hasDraft {
                     workspace.extendSelection(to: address)
                 } else {
                     let anchor = workspace.sheet?.mergedRange(at: address)?.first ?? address
                     workspace.selectCell(anchor)
                     guard workspace.address == anchor else { return }
-                    if event.clickCount == 2 {
+                    if event.clickCount == 2, workspace.formatPainter == nil {
                         beginEditing(row: row, column: column)
                         return
                     }
@@ -530,7 +534,9 @@ struct SheetGrid: NSViewRepresentable {
         }
 
         override func mouseUp(with event: NSEvent) {
+            let paint = trackingCells && workspace?.formatPainter != nil
             trackingCells = false
+            if paint { workspace?.paintSelection() }
             if fillSource != nil { endFill(commit: true, repeatOnly: event.modifierFlags.contains(.option)) }
         }
 
@@ -566,6 +572,10 @@ struct SheetGrid: NSViewRepresentable {
         override func magnify(with event: NSEvent) { handler?.magnify(event.magnification) }
 
         override func keyDown(with event: NSEvent) {
+            if workspace?.formatPainter != nil {
+                workspace?.cancelFormatPainter()
+                if event.keyCode == 53 { return }
+            }
             if fillSource != nil {
                 if event.keyCode == 53 { endFill(commit: false) }
                 return
@@ -619,6 +629,7 @@ struct SheetGrid: NSViewRepresentable {
         private var visibleRows: [Int]?
         private var columns: [Int] = []
         private var rowLimit = 1
+        private var painting = false
         private var currentVisibility = -1
         private var currentLayout = -1
         private var scale: CGFloat = 1
@@ -629,6 +640,10 @@ struct SheetGrid: NSViewRepresentable {
 
         func update(_ table: GridTable) {
             table.updating = true
+            if painting != (workspace.formatPainter != nil) {
+                painting.toggle()
+                table.window?.invalidateCursorRects(for: table)
+            }
             let previous = currentAddress
             let previousFreeze = frozen
             frozen = workspace.gridFreeze

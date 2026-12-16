@@ -62,6 +62,50 @@ func testCalculationReport() throws {
 }
 try testCalculationReport()
 
+func testDocumentWindows() throws {
+    let documents = DocumentWindows()
+    let a = dir.appendingPathComponent("左.xlsx")
+    let b = dir.appendingPathComponent("右.xlsx")
+    for url in [a, b] { try FileManager.default.copyItem(at: excel, to: url) }
+    documents.showWindow()
+    let first = documents.windows[0]
+    let left = first.workspace
+    left.requestOpen([a, b])
+    expect(documents.windows.count == 2 && left.url?.lastPathComponent == a.lastPathComponent, "reuse empty window")
+    let second = documents.windows.first { $0 !== first }!
+    let right = second.workspace
+    left.selectCell(cell("B1"))
+    left.draftKind = .number
+    left.draftText = "71"
+    left.applyDraft()
+    left.toggleFocus()
+    right.selectCell(cell("B1"))
+    right.draftKind = .number
+    right.draftText = "31"
+    let link = dir.appendingPathComponent("链接.xlsx")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: a)
+    right.requestOpen([a, link, b])
+    expect(documents.windows.count == 2 && left.isDirty && right.hasDraft, "reopening keeps edits in both windows")
+    expect(left.isFocused && !right.isFocused, "independent panel state")
+    expect(right.save() && !right.isDirty && left.isDirty, "save just one window")
+    expect(try Workbook(a).worksheet(0).display(cell("B1")) == "12", "untouched file on disk")
+    expect(try Workbook(b).worksheet(0).display(cell("C1")) == "62", "second workbook recalculated")
+    left.undo()
+    expect(left.sheet?.display(cell("B1")) == "12" && right.sheet?.display(cell("B1")) == "31", "independent undo")
+    second.performClose(nil)
+    expect(documents.windows.count == 1 && documents.windows.first === first && left.canRedo, "close just one document")
+    left.undo(true)
+    expect(left.save(), "save after closing peer")
+    expect(try Workbook(a).worksheet(0).display(cell("C1")) == "142", "first workbook recalculated")
+    first.performClose(nil)
+    expect(documents.windows.isEmpty, "all windows closed")
+    documents.open([a])
+    expect(documents.windows.count == 1 && documents.windows[0].workspace !== left, "open again without a window")
+    documents.windows[0].performClose(nil)
+    print("Independent document windows OK")
+}
+try testDocumentWindows()
+
 func testGrid() throws {
     let sample = dir.appendingPathComponent("grid.xlsx")
     try FileManager.default.copyItem(at: excel, to: sample)
@@ -80,6 +124,39 @@ func testGrid() throws {
     }
     pause()
     guard let table = findTable(win.contentView!) else { fatalError("missing table") }
+    let initial = table.enclosingScrollView!.frame.size
+    w.selectCell(cell("B2"))
+    w.extendSelection(to: cell("C2"))
+    let selection = w.selection
+    w.toggleInspector()
+    pause()
+    expect(!w.inspectorVisible && w.panels.toolbar && table.enclosingScrollView!.frame.width > initial.width + 240, "hide Excel inspector")
+    w.toggleToolbar()
+    pause()
+    expect(table.enclosingScrollView!.frame.height > initial.height + 100, "hide Excel toolbars")
+    w.toggleToolbar()
+    w.setFullScreen(true)
+    pause()
+    expect(w.isFocused && !w.panels.toolbar && !w.inspectorVisible, "full screen focuses document")
+    w.openFind()
+    pause()
+    expect(w.showFind && w.inspectorVisible, "Excel search temporarily shows results")
+    w.closeFind()
+    expect(!w.inspectorVisible, "search restores hidden sidebar")
+    w.setFullScreen(false)
+    pause()
+    expect(!w.isFocused && !w.inspectorVisible && w.panels.toolbar, "restore normal layout")
+    w.toggleInspector()
+    w.toggleFocus()
+    w.setFullScreen(true)
+    w.toggleFocus()
+    w.setFullScreen(false)
+    expect(w.isFocused && !w.inspectorVisible && !w.panels.toolbar, "restore pre-existing focus")
+    w.toggleFocus()
+    pause()
+    expect(table === findTable(win.contentView!) && w.selection == selection && !w.isDirty, "same grid and selection")
+    expect(w.inspectorVisible && w.panels.toolbar && table.enclosingScrollView!.frame.size == initial, "restore grid size")
+    print("Excel sidebar, toolbars, focus, search and full screen restoration OK")
     func mouse(_ type: NSEvent.EventType, _ col: Int, _ row: Int, _ count: Int = 1, _ grip: Bool = false, option: Bool = false) {
         guard let table = findTable(win.contentView!) else { fatalError("missing current grid") }
         let box = table.frameOfCell(atColumn: col, row: row)
@@ -264,6 +341,57 @@ func testGrid() throws {
     expect(fresh.cellStyle(cell("B1")).typeface.color != nil && fresh.cellStyle(cell("C2")).fill != nil, "colors saved")
     print("Excel format and fill handle OK")
     w.closeFileWithoutPrompt()
+    let paintFile = dir.appendingPathComponent("paint.xlsx")
+    try FileManager.default.copyItem(at: excel, to: paintFile)
+    w.open(paintFile)
+    pause()
+    w.toggleFormatPainter()
+    expect(!w.isDirty && w.formatPainter != nil, "arming brush does not edit")
+    mouse(.leftMouseDown, 3, 0)
+    mouse(.leftMouseDragged, 4, 2)
+    expect(style("C1").fill == nil && !w.isDirty, "paint only on mouse up")
+    mouse(.leftMouseUp, 4, 2)
+    expect(w.formatPainter == nil && style("C1").typeface.bold && style("D3").fill != nil, "one-shot brush across range")
+    expect(style("C2").horizontal == .center && style("D2").edges["bottom"]?.style == "thick", "paint alignment and border")
+    expect(w.sheet!.value(cell("C1")).formula == "B1*2" && read("C1") == "24" && read("D3") == "46002", "paint leaves formulas and raw dates alone")
+    expect(w.save(), "save painted cells")
+    let painted = try Workbook(paintFile).worksheet(0)
+    expect(painted.cellStyle(cell("C1")).fill != nil && painted.value(cell("C1")).formula == "B1*2", "paint round trip")
+    w.undo()
+    expect(style("C1").fill == nil && style("D3").number == 164, "undo an entire stroke after save")
+    w.undo(true)
+    expect(style("C1").fill != nil && !w.isDirty, "redo paint after save")
+    w.selectCell(cell("B1"))
+    w.extendSelection(to: cell("B2"))
+    w.toggleFormatPainter()
+    w.toggleFormatPainter(continuous: true)
+    w.selectSheet(1)
+    pause()
+    mouse(.leftMouseDown, 1, 0)
+    mouse(.leftMouseUp, 1, 0)
+    expect(w.formatPainter?.continuous == true && w.selection.label == "A1:A2", "multi-cell stamp across sheets")
+    expect(style("A1").number == 2 && style("A2").number == 165 && read("A1") == "保留内容", "custom format on second sheet")
+    w.selectSheet(0)
+    pause()
+    mouse(.leftMouseDown, 3, 1)
+    mouse(.leftMouseDragged, 5, 4)
+    mouse(.leftMouseUp, 5, 4)
+    expect(style("C2").number == 2 && style("D3").number == 165 && style("F6").number == 165, "repeat pattern over visible cells")
+    expect(style("C4").number == 0 && style("E3").number == 0, "skip hidden rows and columns")
+    let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: win.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+    findTable(win.contentView!)!.keyDown(with: escape)
+    expect(w.formatPainter == nil, "escape stops continuous paint")
+    w.selectCell(cell("B1"))
+    w.extendSelection(to: cell("B2"))
+    w.toggleFormatPainter()
+    let pattern = w.formatPainter!.pattern
+    expect((try? pattern.destination(GridSelection(cell("XFD1048576")))) == nil, "reject partial out-of-bounds stamp")
+    let other = try Workbook(excel)
+    expect((try? other.format(GridSelection(cell("A1")), sheet: 0, change: .paint(pattern))) == nil, "never reuse workbook-local IDs in another file")
+    w.closeFileWithoutPrompt()
+    expect(w.formatPainter == nil, "no brush after close")
+    print("Excel format painter OK")
+
     let seriesFile = dir.appendingPathComponent("series.xlsx")
     try FileManager.default.copyItem(at: excel, to: seriesFile)
     w.open(seriesFile)
@@ -548,6 +676,12 @@ func openPaper(_ url: URL) {
     expect(w.wordCanvas != nil, "live pages did not load")
 }
 openPaper(docx)
+w.showReview = true
+w.toggleFocus()
+expect(!w.inspectorVisible && !w.panels.toolbar && w.wordCanvas != nil, "Word focus")
+w.toggleFocus()
+expect(w.showReview && w.panels.toolbar, "Word review restored")
+w.showReview = false
 expect(w.wordPageCount == 2, "preserve manual page break")
 let paper = js("""
     const pages = [...document.querySelectorAll("section.docx")];
@@ -623,6 +757,10 @@ let pptx = dir.appendingPathComponent("样例.pptx")
 let liveDeck = dir.appendingPathComponent("画布编辑.pptx")
 try FileManager.default.copyItem(at: pptx, to: liveDeck)
 w.open(liveDeck)
+w.toggleFocus()
+expect(!w.inspectorVisible && !w.panels.navigation && !w.panels.toolbar, "PPT focus")
+w.toggleFocus()
+expect(w.inspectorVisible && w.panels.navigation && w.panels.toolbar, "PPT restored")
 guard let canvas = w.slideCanvas else { throw OfficeError("missing slide editor") }
 win.contentView = canvas.view
 waitFor { !w.previewBusy }
@@ -706,6 +844,11 @@ print("PowerPoint history OK")
 
 let pdfURL = dir.appendingPathComponent("批注样例.pdf")
 w.open(pdfURL)
+w.toggleInspector()
+w.toggleFocus()
+expect(!w.inspectorVisible && !w.panels.toolbar, "PDF focus")
+w.toggleFocus()
+expect(w.inspectorVisible && w.panels.toolbar, "PDF notes restored")
 let pdfView = DocumentPDFView()
 pdfView.document = w.readablePDF
 w.pdfView = pdfView
