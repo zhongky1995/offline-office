@@ -120,9 +120,19 @@ struct WorkspaceView: View {
     private func documentToolbar(for editor: Workspace.Editor) -> some View {
         HStack(spacing: 12) {
             Button { workspace.chooseFile() } label: { Label("打开…", systemImage: "folder") }
-            Button { workspace.save() } label: { Label("保存", systemImage: "square.and.arrow.down") }
-                .disabled(!workspace.isDirty)
-                .help("保存回原文件（⌘S）")
+            if let format = workspace.legacyFormat {
+                Button { workspace.convertLegacy() } label: {
+                    if workspace.convertingLegacy {
+                        HStack { ProgressView().controlSize(.small); Text("正在转换…") }
+                    } else {
+                        Label("转为 " + format.rawValue.uppercased() + " 编辑…", systemImage: "doc.badge.plus")
+                    }
+                }.disabled(workspace.convertingLegacy).help(format.warning)
+            } else {
+                Button { workspace.save() } label: { Label("保存", systemImage: "square.and.arrow.down") }
+                    .disabled(!workspace.isDirty)
+                    .help("保存回原文件（⌘S）")
+            }
             Button { workspace.undo() } label: { Image(systemName: "arrow.uturn.backward") }
                 .disabled(!workspace.canUndo).help("撤销（⌘Z）").accessibilityLabel("撤销")
             Button { workspace.undo(true) } label: { Image(systemName: "arrow.uturn.forward") }

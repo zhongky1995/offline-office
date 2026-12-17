@@ -2,6 +2,18 @@
 
 [返回首页](../README.md)
 
+## 旧版 Office 文件
+
+0.6.6 在 Finder 中登记旧版文件的只读打开方式。仅查看时不在文档目录生成副本。要编辑时点工具栏「转为 XLSX 编辑…」「转为 DOCX 编辑…」，也可选「文件 → 转换为可编辑副本…」。选择新文件名后，coffice 在本机转换，回读验证后再打开新窗口。⌘S 只更新新文件。
+
+| 旧格式 | 查看 | 可编辑副本 |
+| --- | --- | --- |
+| Excel `.xls`、`.xlt` | macOS 快速查看 | `.xlsx`，限未加密的二进制工作簿。最多 32 MiB，各工作表数据矩形合计不超过 1,000 万格 |
+| Word `.doc`、`.dot` | macOS `textutil` 导入，本地排版 | `.docx`，复杂分页、图片、表格、批注和修订可能变化或丢失 |
+| PowerPoint `.ppt`、`.pps`、`.pot` | macOS 快速查看 | 暂不转换 |
+
+快速查看的效果取决于系统。Excel 转换以数据和常用公式为主，复杂公式、格式、图表及图片需要复核，不保留宏。扩展名为 `.xls` 的 HTML 和 XML 导出文件不属于二进制工作簿。合同审阅请保留旧版原件核对。应用不会把现代 Office 文件改名为旧格式写回。
+
 ## 多窗口查看
 
 0.6.4 支持用 ⌘O 多选文件，也可以从 Finder 打开或一次拖入多份文档。每份文件使用独立窗口，重复打开同一文件会回到已有窗口。⌘S、⌘Z 和 ⌘W 分别保存、撤销和关闭当前窗口中的文档。
@@ -63,6 +75,8 @@ DOCX 和 PPTX 在系统 WebKit 的非持久环境中使用随包组件排版。�
 ## 许可证
 
 源码采用 [MIT 许可证](../LICENSE)。
+
+旧版 Excel 转换按需使用 [SheetJS CE 0.20.3](https://docs.sheetjs.com/docs/getting-started/installation/standalone/)，随包附带 [Apache 2.0 许可证](../Resources/LegacyExcel/LICENSE)。使用[官方发行包](https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz)中的 `package/dist/LICENSE` 及 `package/dist/xlsx.full.min.js`。脚本原文 SHA-256 为 `cc015130aa8521e7f088f88898eba949ccdcbfb38df0bd129b44b7273c3a6f41`，用 `gzip -nc9` 压缩到 `Resources/LegacyExcel/xlsx.full.min.js.gz`。运行时由本机 JavaScriptCore 加载，不访问 CDN。
 
 Excel 计算包含 [IronCalc v0.9.1](https://github.com/ironcalc/IronCalc/tree/v0.9.1) 的 `@ironcalc/wasm-xlsx` 构建产物。其 [MIT](../Resources/IronCalc/LICENSE-MIT)、[Apache 2.0](../Resources/IronCalc/LICENSE-Apache-2.0) 和[第三方授权声明](../Resources/IronCalc/THIRD-PARTY-NOTICES.md) 随 App 一起打包。
 

@@ -584,9 +584,51 @@ final class Workspace: ObservableObject {
         }
     }
 
+    private static let supportedExtensions = [
+        "xlsx", "pptx", "docx", "pdf", "xls", "xlt", "doc", "dot", "ppt", "pps", "pot", "xlsm", "pptm", "ods", "odp"
+    ]
+
+    var legacyFormat: LegacyOffice? { url.flatMap(LegacyOffice.init) }
+    @Published private(set) var convertingLegacy = false
+
+    func convertLegacy() {
+        guard let source = url, let format = legacyFormat, !convertingLegacy else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: format.rawValue)!]
+        panel.title = "转换为可编辑副本"
+        panel.prompt = "转换并打开"
+        panel.message = format.warning
+        panel.directoryURL = source.deletingLastPathComponent()
+        let preferred = source.deletingPathExtension().appendingPathExtension(format.rawValue)
+        panel.nameFieldStringValue = FileManager.default.fileExists(atPath: preferred.path)
+            ? source.deletingPathExtension().lastPathComponent + "-可编辑副本." + format.rawValue
+            : preferred.lastPathComponent
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        convertLegacy(to: destination)
+    }
+
+    func convertLegacy(to destination: URL) {
+        guard let source = url, let format = legacyFormat, !convertingLegacy else { return }
+        convertingLegacy = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try format.createCopy(of: source, at: destination) }
+            DispatchQueue.main.async {
+                guard let self, self.url == source else { return }
+                self.convertingLegacy = false
+                switch result {
+                case .success:
+                    self.message = "已另存可编辑副本 · " + destination.lastPathComponent
+                    self.requestOpen([destination])
+                case .failure(let error):
+                    self.show(error, title: "无法转换为可编辑副本")
+                }
+            }
+        }
+    }
+
     func chooseFile() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = ["xlsx", "pptx", "xls", "ppt", "xlsm", "pptm", "docx", "doc", "ods", "odp", "pdf"].compactMap { UTType(filenameExtension: $0) }
+        panel.allowedContentTypes = Self.supportedExtensions.compactMap { UTType(filenameExtension: $0) }
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         panel.directoryURL = url?.deletingLastPathComponent()
@@ -603,9 +645,7 @@ final class Workspace: ObservableObject {
         let target = target.resolvingSymlinksInPath()
         if target == url { return }
         do {
-            switch target.pathExtension.lowercased() {
-            case "xlsx", "pptx", "pdf", "docx", "doc", "ppt", "pptm", "odp", "xls", "xlsm", "ods": break
-            default:
+            guard Self.supportedExtensions.contains(target.pathExtension.lowercased()) else {
                 throw OfficeError("请选择 Excel、PowerPoint、Word 或 PDF 文件。")
             }
             guard finishCurrent() else { return }
@@ -618,10 +658,10 @@ final class Workspace: ObservableObject {
                 sheet = first
                 inspectCell(CellAddress(row: nextVisibleRow(from: 1, direction: 1),
                                         column: nextVisibleColumn(from: 1, direction: 1)))
-            case "ppt", "pptm", "odp", "xls", "xlsm", "ods":
+            case "ppt", "pps", "pot", "pptm", "odp", "xls", "xlt", "xlsm", "ods":
                 reset(to: target, editor: .quickLook(target))
-                let format = ["xls", "xlsm", "ods"].contains(target.pathExtension.lowercased()) ? ".xlsx" : ".pptx"
-                message = "系统快速查看 · 仅供阅读，编辑请使用 \(format)"
+                let format = ["xls", "xlt", "xlsm", "ods"].contains(target.pathExtension.lowercased()) ? ".xlsx" : ".pptx"
+                message = legacyFormat == .excel ? "旧版 Excel · 只读，可转换为 XLSX 副本" : "系统快速查看 · 仅供阅读，编辑请使用 \(format)"
             case "pptx":
                 let presentation = try Presentation(target)
                 let first = try presentation.slide(0)
@@ -636,7 +676,7 @@ final class Workspace: ObservableObject {
                     previewBusy = true
                     slideCanvas = SlideCanvas(workspace: self)
                 }
-            case "docx", "doc":
+            case "docx", "doc", "dot":
                 reset(to: target, editor: .word)
                 if target.pathExtension.lowercased() == "docx", let document = try? WordDocument(target) {
                     word = document
@@ -644,7 +684,7 @@ final class Workspace: ObservableObject {
                     showReview = trackingWord || !reviewItems.isEmpty
                     wordCanvas = WordCanvas(document, workspace: self)
                 } else {
-                    message = target.pathExtension.lowercased() == "doc" ? "旧版 Word · 仅供阅读" : "此文档受保护或包含特殊结构，仅供阅读"
+                    message = legacyFormat == .word ? "旧版 Word · 只读，可转换为 DOCX 副本" : "此文档受保护或包含特殊结构，仅供阅读"
                     startPreview(.word)
                 }
             default:
@@ -659,6 +699,7 @@ final class Workspace: ObservableObject {
     }
 
     private func reset(to target: URL?, editor: Editor?) {
+        convertingLegacy = false
         sheetPreviewTask?.cancel()
         sheetPreviewTask = nil
         spreadsheetCalculation?.cancel()

@@ -20,6 +20,7 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let fileMenu = NSMenu(title: "文件")
         add("打开文件…", #selector(openFile), "o", to: fileMenu)
         add("保存", #selector(saveFile), "s", to: fileMenu)
+        add("转换为可编辑副本…", #selector(convertLegacy), "", to: fileMenu)
         add("关闭文档", #selector(closeFile), "w", to: fileMenu)
         file.submenu = fileMenu
         menu.addItem(file)
@@ -93,6 +94,7 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if let fieldUndo { fieldUndo.redo() } else { workspace?.undo(true) }
     }
     @objc private func openFile() { documents.chooseFiles() }
+    @objc private func convertLegacy() { workspace?.convertLegacy() }
     @objc private func saveFile() { workspace?.save() }
     @objc private func closeFile() { window?.performClose(nil) }
     @objc private func findDocument() { workspace?.openFind() }
@@ -133,6 +135,7 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(toggleWindowFullScreen):
             menuItem.title = window?.styleMask.contains(.fullScreen) == true ? "退出全屏" : "进入全屏"
             return window?.isVisible == true
+        case #selector(convertLegacy): return workspace.legacyFormat != nil && !workspace.convertingLegacy
         case #selector(saveFile): return workspace.isDirty
         case #selector(closeFile): return true
         case #selector(findDocument): return workspace.canSearch

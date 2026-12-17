@@ -1,4 +1,5 @@
 import WebKit
+import JavaScriptCore
 import AppKit
 import PDFKit
 import SwiftUI
@@ -61,6 +62,56 @@ func testCalculationReport() throws {
     print("Excel formula report navigation and isolated edits OK")
 }
 try testCalculationReport()
+
+func testLegacyImport() throws {
+    let source = dir.appendingPathComponent("原件.XLS")
+    let output = dir.appendingPathComponent("副本.xlsx")
+    let legacy = try LegacyOffice.spreadsheetContext()
+    let encoded = legacy.evaluateScript("""
+        const book = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['中文',12]]), '费用');
+        XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['另一张表']]), '附表');
+        XLSX.write(book, {bookType:'biff8',type:'base64'})
+        """)!.toString()!
+    try Data(base64Encoded: encoded)!.write(to: source)
+    let version = try FileVersion(source)
+    let reader = Workspace()
+    reader.open(source)
+    expect(reader.legacyFormat == .excel && !reader.isDirty && !reader.canEdit, "read only legacy XLS")
+    var opened: [URL] = []
+    reader.openDocuments = { opened = $0 }
+    reader.convertLegacy(to: output)
+    waitFor { !reader.convertingLegacy }
+    expect(opened == [output] && reader.legacyFormat == .excel, "copy opens separately")
+    let book = try Workbook(output)
+    expect(book.sheets.count == 2 && book.sheets[1].name == "附表", "XLS sheet names")
+    expect(try book.worksheet(0).display(cell("A1")) == "中文", "XLS Unicode")
+    try book.edit(cell("B1"), sheet: 0, text: "28", kind: .number)
+    try book.save()
+    expect(try Workbook(output).worksheet(0).display(cell("B1")) == "28", "save converted XLSX")
+    let saved = try FileVersion(output)
+    expect((try? LegacyOffice.excel.createCopy(of: source, at: output)) == nil, "refuse overwrite")
+    expect(try FileVersion(output) == saved, "existing copy intact")
+    expect(try FileVersion(source) == version, "XLS original intact")
+    reader.closeFileWithoutPrompt()
+
+    let doc = dir.appendingPathComponent("阅读样例.doc")
+    let wordCopy = dir.appendingPathComponent("可编辑.docx")
+    let old = try FileVersion(doc)
+    try LegacyOffice.word.createCopy(of: doc, at: wordCopy)
+    let word = try WordDocument(wordCopy)
+    expect(try word.replace("Project Alpha", with: "Project Beta", all: false) == 1, "edit converted Word")
+    try word.save()
+    expect(try WordDocument(wordCopy).selections(matching: "Project Beta", allowMixedStyles: true).count == 1, "save converted DOCX")
+    expect(try FileVersion(doc) == old, "DOC original intact")
+    let invalid = dir.appendingPathComponent("损坏.xls")
+    let failed = dir.appendingPathComponent("损坏.xlsx")
+    try Data("invalid".utf8).write(to: invalid)
+    expect((try? LegacyOffice.excel.createCopy(of: invalid, at: failed)) == nil, "reject invalid XLS")
+    expect(!FileManager.default.fileExists(atPath: failed.path), "no output after failure")
+    print("Legacy XLS/DOC offline import, original protection and editable copies OK")
+}
+try testLegacyImport()
 
 func testDocumentWindows() throws {
     let documents = DocumentWindows()

@@ -10,21 +10,24 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
         let base64: String
         let reviewMode: String
 
+        static func legacyWord(_ url: URL) throws -> Data {
+            try localCommand("/usr/bin/textutil", [
+                "-noload", "-nostore", "-format", "doc", "-convert", "docx", "-stdout", url.path
+            ])
+        }
+
         init(_ url: URL, snapshot: OfficePackage.Snapshot? = nil,
              editing: Bool = false, review: ReviewView = .markup, resources: URL = Bundle.main.resourceURL!.appendingPathComponent("Layout")) throws {
             reviewMode = review.mode
             let ext = url.pathExtension.lowercased()
-            isWord = ext == "docx" || ext == "doc"
+            isWord = ["docx", "doc", "dot"].contains(ext)
             let files = isWord ? ["jszip.min.js", "docx-preview.min.js"] : ["pptx.min.js"]
             script = try (files + (editing ? [isWord ? "word-editor.js" : "slide-editor.js"] : []) + ["layout.js"]).map {
                 try String(contentsOf: resources.appendingPathComponent($0), encoding: .utf8)
             }.joined(separator: "\n;\n")
             let data: Data
-            if ext == "doc" {
-                // The system importer handles legacy Word in read-only mode.
-                data = try localCommand("/usr/bin/textutil", [
-                    "-noload", "-nostore", "-format", "doc", "-convert", "docx", "-stdout", url.path
-                ])
+            if ext == "doc" || ext == "dot" {
+                data = try Self.legacyWord(url)
             } else if let snapshot, !snapshot.parts.isEmpty {
                 let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,

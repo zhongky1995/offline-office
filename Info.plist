@@ -8,8 +8,8 @@
     <key>CFBundleIdentifier</key><string>local.officedesk.documents</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.6.5</string>
-    <key>CFBundleVersion</key><string>29</string>
+    <key>CFBundleShortVersionString</key><string>0.6.6</string>
+    <key>CFBundleVersion</key><string>30</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -28,12 +28,22 @@
             </array>
         </dict>
         <dict>
-            <key>CFBundleTypeName</key><string>Word 文档</string>
+            <key>CFBundleTypeName</key><string>Office 文档（阅读）</string>
             <key>CFBundleTypeRole</key><string>Viewer</string>
             <key>LSHandlerRank</key><string>Alternate</string>
             <key>LSItemContentTypes</key>
             <array>
                 <string>com.microsoft.word.doc</string>
+                <string>com.microsoft.word.dot</string>
+                <string>com.microsoft.excel.xls</string>
+                <string>com.microsoft.excel.xlt</string>
+                <string>com.microsoft.powerpoint.ppt</string>
+                <string>com.microsoft.powerpoint.pps</string>
+                <string>com.microsoft.powerpoint.pot</string>
+                <string>org.openxmlformats.spreadsheetml.sheet.macroenabled</string>
+                <string>org.openxmlformats.presentationml.presentation.macroenabled</string>
+                <string>org.oasis-open.opendocument.spreadsheet</string>
+                <string>org.oasis-open.opendocument.presentation</string>
             </array>
         </dict>
     </array>

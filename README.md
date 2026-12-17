@@ -4,17 +4,17 @@
 
 <h1 align="center">coffice</h1>
 
-<p align="center">在 Mac 上离线处理 Word、Excel、PowerPoint 和 PDF。改完按 <kbd>⌘</kbd> <kbd>S</kbd>，保存回原文件。</p>
+<p align="center">在 Mac 上离线处理 Word、Excel、PowerPoint 和 PDF。改完按 <kbd>⌘</kbd> <kbd>S</kbd>，保存当前可编辑文件。</p>
 
 <p align="center">
-  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.5/coffice-0.6.5-macOS-universal.dmg"><strong>下载 coffice 0.6.5 通用版 DMG（4.8 MB）</strong></a>
-  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.5">发布说明与校验值</a>
+  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.6/coffice-0.6.6-macOS-universal.dmg"><strong>下载 coffice 0.6.6 通用版 DMG（5.8 MB）</strong></a>
+  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.6">发布说明与校验值</a>
   · <a href="https://github.com/zhongky1995/offline-office/issues">反馈问题</a>
 </p>
 
 <p align="center">macOS 13+ · Apple 芯片和 Intel · 无需账号 · 无需安装 LibreOffice</p>
 
-**0.6.5 新增多窗口、专注查看和 Excel 格式刷。** 按 **⌘O** 同时打开两份表格，按 **⌃⌘2** 左右并排核对。想把表头样式用到同一工作簿的另一张表，选中表头，点「格式刷」，切换工作表后点目标起始格即可。
+**0.6.6 支持把旧版 Excel 和 Word 转成可编辑副本。** 打开 `.xls` 或 `.doc` 时先只读查看。需要修改时，点工具栏的转换按钮，另存为 `.xlsx` 或 `.docx`。原件和副本可以并排核对。旧版 `.ppt` 目前仅支持预览。
 
 **Word 合同审阅**　打开带修订的 `.docx`，即可查看改动、逐条接受或拒绝、回复批注。收到两份没有修订标记的合同，也可以对比正文，另存一份红线版。
 
@@ -22,26 +22,26 @@
 
 图中的付款周期从 30 日改为 60 日。点右侧第一条记录可定位到原段落。点「拒绝」恢复 30 日，点「接受」保留 60 日。
 
-[安装与升级](#安装与升级) · [并排与专注查看](#并排与专注查看) · [Word 合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
+[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [Word 合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
 
 ## 安装与升级
 
-1. [下载 coffice 0.6.5 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.5/coffice-0.6.5-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
+1. [下载 coffice 0.6.6 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.6/coffice-0.6.6-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
 2. 升级前先确认文档已保存，按 **⌘Q** 完全退出旧版 coffice。打开 DMG，将 **coffice.app** 拖到 **Applications（应用程序）**。Finder 询问时选择「替换」。
-3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.5**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存到原文件。
+3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.6**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
 
 > **首次打开**　应用使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256，再参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
 
 <details>
 <summary>如何核对下载文件，或从「本地文档」升级</summary>
 
-若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.5 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.5)上的 SHA-256 比对。若不一致，请勿安装。
+若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.6 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.6)上的 SHA-256 比对。若不一致，请勿安装。
 
 ```sh
-shasum -a 256 ~/Downloads/coffice-0.6.5-macOS-universal.dmg
+shasum -a 256 ~/Downloads/coffice-0.6.6-macOS-universal.dmg
 ```
 
-从「本地文档」升级时，Finder 不会自动替换旧文件名。确认新版工作正常后，可将「应用程序」中的 `本地文档.app` 移到废纸篓。原有文档无需导入或转换。
+从「本地文档」升级时，Finder 不会自动替换旧文件名。确认新版工作正常后，可将「应用程序」中的 `本地文档.app` 移到废纸篓。更换应用名称不会影响已有文件。
 
 </details>
 
@@ -54,7 +54,22 @@ shasum -a 256 ~/Downloads/coffice-0.6.5-macOS-universal.dmg
 | PowerPoint `.pptx` | 点文字直接改，拖动文本框和图片，调整大小、换图、调页序 | 静态显示。组合、旋转、图表、SmartArt 和动画等支持有限 |
 | PDF `.pdf` | 阅读、查找、高亮选中文字、添加文字批注、把另一份 PDF 追加到末尾 | 不改写原有正文。带签名栏、加密或受限的文件可能只读 |
 
-旧版 `.doc` 由 macOS 导入阅读。`.xls`、`.xlsm`、`.ods`、`.ppt`、`.pptm` 和 `.odp` 会尝试使用系统快速查看，能否显示取决于本机环境。
+### 旧版 Office 文件
+
+在 Finder 中右键点文件，选「打开方式 → coffice」，或在应用里按 **⌘O**。只查看时，coffice 不会在文件旁边生成副本。
+
+| 文件 | 打开方式 | 需要编辑时 |
+| --- | --- | --- |
+| Excel `.xls`、`.xlt` | macOS 快速查看 | 点「转为 XLSX 编辑…」 |
+| Word `.doc`、`.dot` | 本机导入并排版 | 点「转为 DOCX 编辑…」 |
+| PowerPoint `.ppt`、`.pps`、`.pot` | macOS 快速查看 | 仅预览，暂不转换 |
+| `.xlsm`、`.pptm`、`.ods`、`.odp` | macOS 快速查看 | 仅预览，暂不转换 |
+
+**以 `报价.xls` 为例**，点「转为 XLSX 编辑…」，选择保存位置和未使用的文件名，如 `报价.xlsx`，再点「转换并打开」。新窗口中按 **⌘S** 只更新 `报价.xlsx`，旧的 `报价.xls` 保持原样。按 **⌃⌘2** 可左右对照。工具栏收起时，也可用「文件 → 转换为可编辑副本…」。
+
+- **Excel**　转换以数据和常用公式为主。请核对复杂公式、样式、图表和图片。宏不会保留。仅支持未加密的二进制工作簿，大小上限为 32 MiB，各工作表数据区域合计不超过 1,000 万格。部分系统导出的 `.xls` 实际是 HTML 或 XML，无法用此功能转换。
+- **Word**　分页、图片和表格可能变化，旧批注和修订可能丢失。审阅合同时请保留原件核对。
+- **预览**　快速查看的显示效果取决于本机 macOS 支持的格式。
 
 ## 常用操作
 
@@ -152,7 +167,7 @@ shasum -a 256 ~/Downloads/coffice-0.6.5-macOS-universal.dmg
 | 打开与保存 | 查找与浏览 | 编辑 |
 | --- | --- | --- |
 | ⌘O 打开或多选 | ⌘F 查找 | ⌘Z 撤销 |
-| ⌘S 保存回原文件 | ⌘G 下一处，⇧⌘G 上一处 | ⇧⌘Z 重做 |
+| ⌘S 保存当前可编辑文件 | ⌘G 下一处，⇧⌘G 上一处 | ⇧⌘Z 重做 |
 | ⌘W 关闭当前窗口 | ⌘+ 放大，⌘− 缩小，⌘0 恢复 100% | ⌘C 复制，⌘V 粘贴 |
 
 | 窗口与布局 | 操作 |
@@ -164,7 +179,7 @@ shasum -a 256 ~/Downloads/coffice-0.6.5-macOS-universal.dmg
 
 ## 文件保存在什么地方
 
-coffice 在本机读取、排版、计算和保存文件，无需上传文档。**⌘S 会更新你打开的那份文件**。想保留修改前的版本，可先在 Finder 中复制一份。
+coffice 在本机读取、排版、计算和保存文件，无需上传文档。**⌘S 会更新当前窗口的可编辑文件**。直接打开现代 Office 文件或 PDF 时，修改会保存到原文件。旧格式转换后，修改只保存到新副本。
 
 保存时，应用先在原文件所在目录写入并验证临时内容，再替换原件。如果检测到文件已被其他程序修改，会停止覆盖。当前文档最多保留 50 步撤销历史，大文件可能更少。保存后仍可撤销，撤销后需再保存一次才会写回磁盘。切换窗口会保留各自的撤销历史，关闭文档才会清空该文档的历史。
 
@@ -191,11 +206,11 @@ open dist/coffice.app
 ```sh
 ./Checks/run.sh                     # 文件读写、预览、重算、搜索和保存冲突
 ./Checks/run.sh --calculation-only  # 仅测试 Excel 公式重算
-./Checks/editing.sh                 # 多窗口、专注查看、格式刷、网格交互、原页编辑和保存
+./Checks/editing.sh                 # 旧格式转换、原件保护、多窗口、格式刷、原页编辑和保存
 ./Checks/review.sh                  # DOCX 修订、批注回复、版本对比和 PDF 输出
 ```
 
-Excel 使用内置 IronCalc 重算，使用 Core Graphics 和 PDFKit 生成分页预览。Word 和 PowerPoint 使用系统 WebKit 与随包组件排版，限制文档脚本、外部导航和远程资源加载。具体实现和依赖版本见[开发说明](docs/development.md)。
+旧版 Excel 转换按需加载随包的 SheetJS CE。Excel 使用内置 IronCalc 重算，使用 Core Graphics 和 PDFKit 生成分页预览。Word 和 PowerPoint 使用系统 WebKit 与随包组件排版，限制文档脚本、外部导航和远程资源加载。具体实现和依赖版本见[开发说明](docs/development.md)。
 
 </details>
 
