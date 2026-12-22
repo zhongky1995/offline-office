@@ -573,6 +573,8 @@ func testGridPanes() throws {
     w.selectCell(cell("C5"))
     w.freezeAtSelection()
     pause()
+    let expectedWidth = w.sheet!.columnWidth(1) * 0.75
+    expect(abs(table.tableColumns[1].width - expectedWidth) <= 1,"grid matches printed column width")
     let custom = SheetFreeze(rows: 4, columns: 2)
     expect(w.sheet!.frozen == custom, "freeze above and left")
     w.undo()
@@ -580,8 +582,12 @@ func testGridPanes() throws {
     w.undo(true)
     pause()
     expect(w.sheet!.frozen == custom, "redo freeze")
-    scroll(390,300)
+    // The H column must be visible to the right of the two pinned columns.
+    let fixedWidth = table.rect(ofColumn:2).maxX
+    scroll(h22.midX - fixedWidth - 24,300)
     let multi = SheetGrid.PaneGeometry(table)
+    expect(h22.midX > multi.viewport.minX + multi.width && h22.midX < multi.viewport.maxX,
+           "H2 clear of the frozen columns")
     expect(multi.rowCount == 3 && multi.columnCount == 2, "hidden row 4 does not occupy space")
     expect(multi.displayed(table.frameOfCell(atColumn: 3, row: 3)) == nil, "C5 hidden behind both dividers")
     let b2 = table.frameOfCell(atColumn: 2, row: 1)
@@ -954,3 +960,66 @@ w.undo(true)
 expect(w.readablePDF!.page(at: 0)!.annotations.count == annotated && !w.isDirty, "redo PDF")
 w.closeFileWithoutPrompt()
 print("PDF history OK")
+
+func exportedPDF() throws -> PDFDocument {
+    waitFor { w.canExportPDF }
+    var result: Result<Data,Error>?
+    w.generatePDF { result = $0 }
+    waitFor { result != nil }
+    let data = try result!.get()
+    guard let pdf = PDFDocument(data:data) else { throw OfficeError("Invalid export") }
+    return pdf
+}
+
+func testPDFExports() throws {
+    for ext in ["xlsx","pptx"] {
+        let url = dir.appendingPathComponent("中文导出."+ext)
+        let version = try FileVersion(url)
+        w.open(url)
+        let slides = ext == "pptx"
+        if slides { win.contentView = w.slideCanvas!.view }
+        waitFor { !w.previewBusy }
+        let pdf = try exportedPDF()
+        expect(pdf.pageCount == 2, "all slides or all worksheet pages")
+        for (i, phrase) in ["接口变化，又到付款日。","甲方与乙方"].enumerated() {
+            let hits = pdf.findString(phrase,withOptions:[])
+            expect(hits.count == 1 && hits[0].string == phrase && hits[0].pages[0] === pdf.page(at:i),
+                   "exact PDFKit selection on page \(i+1) in \(ext)")
+        }
+        expect(pdf.page(at:1)?.string?.contains("窗口") == true, "second page glyph map")
+        if slides {
+            let metrics = #"""
+            const svg = document.querySelector('#paper svg'), p = svg.querySelector('[data-edit]');
+            const range = document.createRange();range.selectNodeContents(p);
+            const lines = new Set([...range.getClientRects()].map(r=>Math.round((r.top-p.getBoundingClientRect().top)/svg.getBoundingClientRect().width*100)));
+            return JSON.stringify([svg.style.width,p.offsetWidth,p.offsetHeight,lines.size]);
+            """#
+            let initial = js(metrics)
+            for z in [60,140,200,100] {
+                w.setZoom(z)
+                expect(js(metrics) == initial,"slide line breaks unchanged at \(z)%")
+                let width = Double(js("return String(document.querySelector('#paper svg').getBoundingClientRect().width)"))!
+                expect(abs(width - pdf.page(at:0)!.bounds(for:.mediaBox).width * Double(z)/100) < 1,"slide PDF width")
+            }
+            w.moveSlide(1)
+            expect(!w.canExportPDF && w.save(),"save changed page order before exporting")
+            let reordered = try exportedPDF()
+            expect(reordered.page(at:0)?.string?.contains("窗口") == true,"export latest order")
+        } else {
+            expect(pdf.string?.contains("$120.00") == true && pdf.string?.contains("200") == false,"sheet values and hidden row")
+            w.toggleSheetLayout()
+            waitFor { !w.previewBusy }
+            let preview = try exportedPDF()
+            expect(preview.string == pdf.string && preview.string == w.preview?.string,"grid and preview export agree")
+            w.selectSheet(1)
+            let other = try exportedPDF()
+            expect(other.pageCount == 1 && other.string?.contains("保留内容") == true && other.string?.contains("接口") == false,
+                   "only the selected worksheet")
+            expect(try FileVersion(url) == version,"export did not modify workbook")
+        }
+        w.closeFileWithoutPrompt()
+        win.contentView = nil
+    }
+    print("Excel and PPT PDF export, pagination, zoom, exact Chinese selection and search OK")
+}
+try testPDFExports()

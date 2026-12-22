@@ -682,10 +682,11 @@ struct SheetGrid: NSViewRepresentable {
                 table.rowHeight = 20 * scale
                 for column in table.tableColumns {
                     let base = Int(column.identifier.rawValue).map { currentWorksheet?.columnWidth($0) ?? 64 } ?? 42
-                    let width = max(5, base * scale)
+                    let units = column.identifier.rawValue == "row" ? scale : scale * Worksheet.pointsPerColumnUnit
+                    let width = max(5, base * units)
                     let resizable = column.identifier.rawValue != "row" && canResize
-                    column.minWidth = resizable ? max(5, min(width, Worksheet.columnResizeLimits.lowerBound * scale)) : width
-                    column.maxWidth = resizable ? Worksheet.columnResizeLimits.upperBound * scale : width
+                    column.minWidth = resizable ? max(5, min(width, Worksheet.columnResizeLimits.lowerBound * units)) : width
+                    column.maxWidth = resizable ? Worksheet.columnResizeLimits.upperBound * units : width
                     column.width = width
                     column.resizingMask = resizable ? [.userResizingMask] : []
                     column.headerCell.font = NSFont.systemFont(ofSize: max(7, 11 * scale), weight: .medium)
@@ -793,7 +794,7 @@ struct SheetGrid: NSViewRepresentable {
 
         func finishColumn(_ column: NSTableColumn) -> Bool {
             guard let position = Int(column.identifier.rawValue) else { return false }
-            return workspace.resizeSheetColumn(position, to: column.width / scale)
+            return workspace.resizeSheetColumn(position, to: column.width / (scale * Worksheet.pointsPerColumnUnit))
         }
 
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
@@ -869,38 +870,14 @@ struct SheetGrid: NSViewRepresentable {
     }
 
     final class GridLabel: NSView {
-        private let label = NSTextField(labelWithString: "")
+        override var isFlipped: Bool { true }
+        private var text = ""
+        private var numeric = false
         private var style = SheetCellStyle()
-        private var left: NSLayoutConstraint?
-        private var right: NSLayoutConstraint?
-        private var top: NSLayoutConstraint?
-        private var midpoint: NSLayoutConstraint?
-        private var bottom: NSLayoutConstraint?
         private var zoom: CGFloat = 1
         private var header = false
         var selected = false { didSet { if oldValue != selected { needsDisplay = true } } }
         var inRange = false { didSet { if oldValue != inRange { needsDisplay = true } } }
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            label.maximumNumberOfLines = 1
-            label.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(label)
-            let left = label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4)
-            let right = label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
-            let top = label.topAnchor.constraint(equalTo: topAnchor)
-            let midpoint = label.centerYAnchor.constraint(equalTo: centerYAnchor)
-            let bottom = label.bottomAnchor.constraint(equalTo: bottomAnchor)
-            let height = label.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor)
-            NSLayoutConstraint.activate([left, right, height, midpoint])
-            self.left = left
-            self.right = right
-            self.top = top
-            self.midpoint = midpoint
-            self.bottom = bottom
-        }
-
-        required init?(coder: NSCoder) { nil }
 
         func configure(_ text: String, label description: String, selected: Bool, header: Bool,
                        style: SheetCellStyle, rightAligned: Bool, scale: CGFloat) {
@@ -908,33 +885,12 @@ struct SheetGrid: NSViewRepresentable {
             self.header = header
             self.selected = selected
             zoom = scale
-            let inset = max(2, 4 * scale)
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.alignment = style.horizontal ?? (rightAligned ? .right : .left)
-            paragraph.lineBreakMode = style.wrap ? .byWordWrapping : .byTruncatingTail
-            let font = header ? NSFont.monospacedDigitSystemFont(ofSize: max(6, 10 * scale), weight: .medium)
-                : style.typeface.font(at: scale)
-            let textColor = header ? NSColor.secondaryLabelColor : style.typeface.color ?? .black
-            var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: textColor, .paragraphStyle: paragraph]
-            if style.typeface.underlined { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-            if style.typeface.struck { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            label.maximumNumberOfLines = style.wrap ? 0 : 1
-            label.lineBreakMode = paragraph.lineBreakMode
-            label.attributedStringValue = NSAttributedString(string: text, attributes: attributes)
-            label.setAccessibilityLabel(description + (text.isEmpty ? "，空白" : "，" + text))
-            let indentation = min(CGFloat(style.indent) * 8 * scale, 26 * scale)
-            left?.constant = inset + (paragraph.alignment == .right ? 0 : indentation)
-            right?.constant = -inset - (paragraph.alignment == .right ? indentation : 0)
-            top?.isActive = false
-            midpoint?.isActive = false
-            bottom?.isActive = false
-            if header || ["center", "distributed", "justify"].contains(style.vertical) {
-                midpoint?.isActive = true
-            } else if style.vertical == "top" {
-                top?.isActive = true
-            } else {
-                bottom?.isActive = true
-            }
+            self.text = text
+            numeric = rightAligned
+            setAccessibilityElement(true)
+            setAccessibilityRole(.staticText)
+            setAccessibilityLabel(description + (text.isEmpty ? "，空白" : "，" + text))
+            setAccessibilityValue(text)
             needsDisplay = true
         }
 
@@ -969,6 +925,9 @@ struct SheetGrid: NSViewRepresentable {
             if inRange && !selected {
                 NSColor.systemTeal.withAlphaComponent(0.22).setFill()
                 bounds.fill()
+            }
+            if let ctx = NSGraphicsContext.current?.cgContext {
+                style.drawText(text, numeric:numeric, box:bounds, context:ctx, zoom:zoom, header:header)
             }
             if selected {
                 NSColor.systemTeal.setStroke()

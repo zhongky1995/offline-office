@@ -37,6 +37,7 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
                 try snapshot.write(to: draft)
                 data = try Data(contentsOf: draft)
             } else {
+                if let snapshot, try FileVersion(url) != snapshot.version { throw OfficeError("原文件已在其他程序中更改。") }
                 data = try Data(contentsOf: url)
             }
             base64 = data.base64EncodedString()
@@ -50,6 +51,7 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
     private var timeout: DispatchWorkItem?
     private let output = NSMutableData()
     private var context: CGContext?
+    private var pageCharacters: [PDFTextMap.Characters] = []
     private var wordPages: [[String: Any]] = []
     private var count = 0
     private var index = 0
@@ -147,7 +149,7 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
             if !wordPages.isEmpty { addOutline() }
             context?.closePDF()
             context = nil
-            let exported = PDFTextMap.repair(output as Data, pages: wordPages)
+            let exported = PDFTextMap.repair(output as Data, pages: pageCharacters)
             guard let pdf = PDFDocument(data: exported), pdf.pageCount == count else {
                 finish(.failure(failure))
                 return
@@ -177,6 +179,9 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
             finish(.failure(failure))
             return
         }
+        var characters = PDFTextMap.Characters()
+        characters.add(values["characters"] as? String ?? "")
+        pageCharacters.append(characters)
         let config = WKPDFConfiguration()
         config.rect = CGRect(x: 0, y: y, width: w, height: h)
         view.createPDF(configuration: config) { [weak self] result in

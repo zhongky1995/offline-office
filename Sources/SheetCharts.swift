@@ -72,7 +72,7 @@ struct SheetDrawing {
         return copy
     }
 
-    func draw(_ context: CGContext) {
+    func draw(_ context: CGContext, characters: inout PDFTextMap.Characters) {
         guard !frame.isEmpty else { return }
         context.saveGState()
         defer { context.restoreGState() }
@@ -82,10 +82,11 @@ struct SheetDrawing {
             context.scaleBy(x: 1, y: -1)
             context.draw(image, in: CGRect(origin: .zero, size: frame.size))
         } else if let chart {
-            chart.draw(in: frame, context: context)
+            chart.draw(in: frame, context: context, characters: &characters)
         } else {
             context.setFillColor(gray: 0.96, alpha: 1)
             context.fill(frame)
+            characters.add("此对象暂不支持预览")
             ("此对象暂不支持预览" as NSString).draw(in: frame.insetBy(dx: 6, dy: 6),
                 withAttributes: [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.darkGray])
         }
@@ -164,12 +165,13 @@ private struct SheetChart {
         guard series.contains(where: { $0.values.contains(where: { $0 != nil }) }) else { return nil }
     }
 
-    func draw(in frame: CGRect, context ctx: CGContext) {
+    func draw(in frame: CGRect, context ctx: CGContext, characters: inout PDFTextMap.Characters) {
         let colors = [0x4472C4,0xED7D31,0xA5A5A5,0xFFC000,0x5B9BD5,0x70AD47].map { value in
             NSColor(srgbRed: CGFloat(value >> 16) / 255, green: CGFloat(value >> 8 & 255) / 255,
                     blue: CGFloat(value & 255) / 255, alpha: 1)
         }
         func label(_ text: String, _ rect: CGRect, size: CGFloat = 9, align: NSTextAlignment = .center) {
+            characters.add(text)
             let style = NSMutableParagraphStyle()
             style.alignment = align
             style.lineBreakMode = .byTruncatingTail

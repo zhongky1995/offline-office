@@ -726,6 +726,13 @@ final class Workspace: ObservableObject {
 
     private func reset(to target: URL?, editor: Editor?) {
         convertingLegacy = false
+        exportID = UUID()
+        exportTask?.cancel()
+        exportTask = nil
+        exportLayout?.cancel()
+        exportLayout = nil
+        exportingPDF = false
+        sheetPDFData = nil
         sheetPreviewTask?.cancel()
         sheetPreviewTask = nil
         spreadsheetCalculation?.cancel()
@@ -929,6 +936,7 @@ final class Workspace: ObservableObject {
         guard case .workbook = editor else { return }
         if showSheetLayout {
             showSheetLayout = false
+            sheetPDFData = nil
             sheetPreviewTask?.cancel()
             sheetPreviewTask = nil
             previewID = UUID()
@@ -1614,6 +1622,7 @@ final class Workspace: ObservableObject {
     }
 
     private func previewSheet(_ workbook: Workbook) {
+        sheetPDFData = nil
         sheetPreviewTask?.cancel()
         let id = UUID()
         previewID = id
@@ -1635,9 +1644,11 @@ final class Workspace: ObservableObject {
                 self.sheetPreviewTask = nil
                 self.previewBusy = false
                 do {
-                    guard let doc = PDFDocument(data: try result.get()), doc.pageCount > 0 else {
+                    let bytes = try result.get()
+                    guard let doc = PDFDocument(data: bytes), doc.pageCount > 0 else {
                         throw OfficeError("工作表版式生成失败。")
                     }
+                    self.sheetPDFData = bytes
                     self.preview = doc
                     self.previewMessage = ""
                 } catch {
@@ -1889,6 +1900,103 @@ final class Workspace: ObservableObject {
         return result
     }
 
+    @Published private(set) var exportingPDF = false
+    private var exportTask: Task<Void, Never>?
+    private var exportLayout: OfficeLayout?
+    private var exportID = UUID()
+    private var sheetPDFData: Data?
+
+    var exportTitle: String {
+        switch editor {
+        case .workbook: return "导出当前工作表为 PDF…"
+        case .presentation: return "导出全部幻灯片为 PDF…"
+        case .word: return "导出正文 PDF…"
+        default: return "导出 PDF…"
+        }
+    }
+
+    var canExportPDF: Bool {
+        guard !exportingPDF, !isDirty, !previewBusy else { return false }
+        switch editor {
+        case .workbook(let book): return book.sheets.indices.contains(index) && spreadsheetCalculation == nil
+        case .presentation(let deck): return !deck.paths.isEmpty
+        case .word: return canExportWordPDF
+        default: return false
+        }
+    }
+
+    func exportPDF() {
+        guard canExportPDF else { return }
+        if case .word = editor { exportWordPDF(.final); return }
+        var suffix = ""
+        if case .workbook(let book) = editor {
+            let name = book.sheets[index].name
+            suffix = "-" + name.replacingOccurrences(of:"/",with:"-").replacingOccurrences(of:":",with:"-")
+        }
+        generatePDF { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let data): self.writePDF(data, suffix:suffix)
+            case .failure(let error): self.show(error, title:"导出失败")
+            }
+        }
+    }
+
+    // Keep export independent of navigation and slide gestures. A completed
+    // job must still belong to the same window, saved version and sheet.
+    func generatePDF(_ completion: @escaping (Result<Data,Error>) -> Void) {
+        guard canExportPDF, let url else { return }
+        let id = UUID(), state = stateID, sheetIndex = sheet == nil ? nil : index
+        let snapshot: OfficePackage.Snapshot
+        let path: String?
+        switch editor {
+        case .workbook(let book):
+            if showSheetLayout, preview != nil, let data = sheetPDFData {
+                completion(.success(data))
+                return
+            }
+            snapshot = book.package.snapshot(updating:book.previewParts)
+            path = book.sheets[index].path
+        case .presentation(let deck):
+            snapshot = deck.previewSnapshot
+            path = nil
+        default: return
+        }
+        exportID = id
+        exportingPDF = true
+        let finish: (Result<Data,Error>) -> Void = { [weak self] result in
+            guard let self, self.exportID == id else { return }
+            self.exportTask = nil
+            self.exportLayout = nil
+            self.exportingPDF = false
+            guard self.stateID == state, !self.isDirty, sheetIndex == nil || sheetIndex == self.index else {
+                self.message = "文档或工作表已更改，请重新导出。"
+                return
+            }
+            completion(result)
+        }
+        exportTask = Task.detached(priority:.userInitiated) { [weak self] in
+            do {
+                if let path {
+                    let data = try SheetPreview.render(snapshot,path:path)
+                    try Task.checkCancellation()
+                    await MainActor.run { finish(.success(data)) }
+                } else {
+                    let input = try OfficeLayout.Input(url,snapshot:snapshot)
+                    try Task.checkCancellation()
+                    await MainActor.run { [weak self] in
+                        guard let self, self.exportID == id else { return }
+                        let renderer = OfficeLayout()
+                        self.exportLayout = renderer
+                        renderer.render(input,completion:finish)
+                    }
+                }
+            } catch {
+                await MainActor.run { finish(.failure(error)) }
+            }
+        }
+    }
+
     var canExportWordPDF: Bool { (wordPreviewData != nil || wordCanvas != nil) && !isDirty && !previewBusy }
 
     func exportWordPDF(_ mode: ReviewView? = nil) {
@@ -1907,11 +2015,14 @@ final class Workspace: ObservableObject {
     }
 
     private func writeWordPDF(_ data: Data, mode: ReviewView) {
+        writePDF(data, suffix: reviewItems.isEmpty ? "" : "-" + mode.rawValue)
+    }
+
+    private func writePDF(_ data: Data, suffix: String) {
         guard !isDirty, let url else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.directoryURL = url.deletingLastPathComponent()
-        let suffix = reviewItems.isEmpty ? "" : "-" + mode.rawValue
         panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + suffix + ".pdf"
         panel.prompt = "导出"
         guard panel.runModal() == .OK, let destination = panel.url else { return }

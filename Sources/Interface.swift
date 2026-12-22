@@ -213,8 +213,12 @@ struct WorkspaceView: View {
                     .disabled(!sheet.canResize || (!workspace.selection.multiple && !merged))
                     .help(merged ? "取消选区内的合并，保留原有内容" : "拖选区域后合并，只允许左上角已有内容")
                 }
+                exportButton
                 Button { workspace.openFind() } label: { Label("查找", systemImage: "magnifyingglass") }
                     .disabled(!workspace.canSearch)
+            case .presentation:
+                exportButton
+                Button { workspace.openFind() } label: { Label("查找", systemImage: "magnifyingglass") }
             case .quickLook:
                 EmptyView()
             case .pdf(let pdf):
@@ -230,14 +234,22 @@ struct WorkspaceView: View {
                 .accessibilityLabel("批注列表").help("批注列表")
                 Button { workspace.mergePDF() } label: { Label("合并 PDF…", systemImage: "doc.on.doc") }
                     .disabled(!pdf.canAssemble)
-            default:
-                Button { workspace.openFind() } label: { Label("查找", systemImage: "magnifyingglass") }
             }
         }
         .buttonStyle(.bordered)
         .padding(.horizontal, 17)
         .padding(.vertical, 11)
         .background(.bar)
+    }
+
+    private var exportButton: some View {
+        Button { workspace.exportPDF() } label: {
+            if workspace.exportingPDF { ProgressView().controlSize(.small) }
+            else { Label("导出 PDF…", systemImage: "square.and.arrow.up") }
+        }
+        .disabled(!workspace.canExportPDF)
+        .accessibilityLabel(workspace.exportTitle)
+        .help(workspace.isDirty ? "请先按 ⌘S 保存，再导出 PDF" : workspace.exportTitle)
     }
 
     private var wordFormatting: some View {

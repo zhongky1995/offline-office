@@ -162,28 +162,9 @@ extension SheetGrid {
                 NSColor.systemTeal.withAlphaComponent(0.22).setFill()
                 box.fill()
             }
-            guard !text.isEmpty else { return }
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.alignment = style.horizontal ?? (numeric ? .right : .left)
-            paragraph.lineBreakMode = style.wrap ? .byWordWrapping : .byTruncatingTail
-            let font = header ? NSFont.monospacedDigitSystemFont(ofSize: max(6, 10 * scale), weight: .medium)
-                              : style.typeface.font(at: scale)
-            var attrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: paragraph,
-                .foregroundColor: header ? NSColor.secondaryLabelColor : style.typeface.color ?? .black]
-            if style.typeface.underlined { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-            if style.typeface.struck { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            let value = NSAttributedString(string: text, attributes: attrs)
-            var rect = box.insetBy(dx: max(2, 4 * scale), dy: 0)
-            let indent = min(CGFloat(style.indent) * 8 * scale, 26 * scale)
-            if paragraph.alignment != .right { rect.origin.x += indent }
-            rect.size.width -= indent
-            guard rect.width > 0 else { return }
-            let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
-            let h = ceil(value.boundingRect(with: NSSize(width: rect.width, height: rect.height), options: options).height)
-            let spare = max(0, rect.height - h)
-            if header || style.vertical == "center" { rect.origin.y += spare / 2 }
-            else if style.vertical != "top" { rect.origin.y += spare }
-            value.draw(with: rect, options: options)
+            if let ctx = NSGraphicsContext.current?.cgContext {
+                style.drawText(text, numeric:numeric, box:box, context:ctx, zoom:scale, header:header)
+            }
         }
     }
 }

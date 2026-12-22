@@ -13,6 +13,7 @@ fonts.textContent = Object.entries(substitutes).map(([name, fallback]) =>
 ).join("\n") + `
 body {margin:0; background:white; font-variant-ligatures:none; font-family:"Times New Roman", "Songti SC", serif}
 body > svg {display:block}
+svg p[data-pptx-paragraph] {white-space:pre-wrap}
 section.docx {margin:0 0 12px; width:595pt; min-height:842pt; padding:72pt; box-shadow:none}
 section.docx > * {flex-shrink:0}
 section.docx > footer {display:flex;flex-direction:column;justify-content:flex-end}
@@ -35,6 +36,10 @@ async function ready() {
     root.offsetHeight; // Force layout before awaiting web fonts.
     await document.fonts.ready;
     await Promise.all([...document.images].map(img => img.decode().catch(() => {})));
+}
+
+function pageCharacters(page) {
+    return [...new Set(page.textContent.match(/[\u2E80-\u2FDF\u3400-\u9FFF\uF900-\uFAFF]/g))].join("");
 }
 
 async function showSlide(deck, slide, target = root) {
@@ -67,7 +72,7 @@ async function showSlide(deck, slide, target = root) {
     page.style.width = width + "px";
     page.style.height = height + "px";
     await ready();
-    return { y: 0, width, height };
+    return { y: 0, width, height, characters: target === root ? pageCharacters(page) : "" };
 }
 
 // Resolve page fields in the preview copy, including fields with a cached number.
@@ -474,7 +479,7 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
             }
         }
         // Only the distinct source characters are needed for PDF font maps.
-        const characters = live ? "" : [...new Set(page.textContent.match(/[\u2E80-\u2FDF\u3400-\u9FFF\uF900-\uFAFF]/g))].join("");
+        const characters = live ? "" : pageCharacters(page);
         return {y, width, height, headings, characters};
     });
 }

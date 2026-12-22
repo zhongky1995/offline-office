@@ -81,7 +81,7 @@ struct SheetPreview {
         maxCol = min(CellAddress.maxColumn, maxCol)
         var xs: [CGFloat] = [0], ys: [CGFloat] = [0]
         for column in 1...maxCol {
-            xs.append(xs.last! + (sheet.isColumnHidden(column) ? 0 : sheet.columnWidth(column) * 0.75))
+            xs.append(xs.last! + (sheet.isColumnHidden(column) ? 0 : sheet.columnWidth(column) * Worksheet.pointsPerColumnUnit))
         }
         for row in 1...maxRow {
             if row % 1024 == 0 { try Task.checkCancellation() }
@@ -109,9 +109,30 @@ struct SheetPreview {
     private func slices(_ axis: [CGFloat], start: CGFloat, end: CGFloat, length: CGFloat,
                         breaks: String) throws -> [Range<CGFloat>] {
         let manual = Set((root.child(breaks)?.namedChildren("brk") ?? []).compactMap { $0.attr("id").flatMap(Int.init) })
+        // Treat a merged heading as one row/column group if it fits on
+        // paper. Respect manual breaks and allow oversized groups to split.
+        let horizontal = breaks == "colBreaks"
+        var groups = [Range<CGFloat>]()
+        let spans = merged.compactMap { a,b -> Range<CGFloat>? in
+            let first = horizontal ? a.column : a.row
+            let last = horizontal ? b.column : b.row
+            guard last > first, axis[first-1] >= start, axis[last] <= end,
+                  axis[first-1] < axis[last] else { return nil }
+            return axis[first-1]..<axis[last]
+        }.sorted { $0.lowerBound < $1.lowerBound }
+        for span in spans {
+            if let prev = groups.last, prev.upperBound > span.lowerBound {
+                groups[groups.count-1] = prev.lowerBound..<max(prev.upperBound,span.upperBound)
+            } else { groups.append(span) }
+        }
+        var group = 0
         var result: [Range<CGFloat>] = []
         var lower = start, previous = start
         for (i, point) in axis.enumerated() where point > start && point < end {
+            while group < groups.count && groups[group].upperBound <= point { group += 1 }
+            if group < groups.count, groups[group].lowerBound < point,
+               groups[group].upperBound - groups[group].lowerBound <= length + 0.01,
+               !manual.contains(i) { continue }
             if point - lower > length + 0.01 && previous > lower {
                 result.append(lower..<previous)
                 lower = previous
@@ -163,6 +184,7 @@ struct SheetPreview {
         guard let sink = CGDataConsumer(data: data), let context = CGContext(consumer: sink, mediaBox: &box, nil) else {
             throw OfficeError("无法创建工作表版式。")
         }
+        var characters = [PDFTextMap.Characters]()
         var pageCount = 0
         for area in areas {
             let factor = scale(for: area)
@@ -194,12 +216,14 @@ struct SheetPreview {
                     context.translateBy(x: -tile.minX, y: -tile.minY)
                     context.clip(to: tile)
                     NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-                    try draw(tile, in: context)
+                    var page = PDFTextMap.Characters()
+                    try draw(tile, in: context, characters: &page)
+                    characters.append(page)
                 }
             }
         }
         context.closePDF()
-        return data as Data
+        return PDFTextMap.repair(data as Data, pages: characters)
     }
 
     private func rect(_ a: CellAddress, _ b: CellAddress) -> CGRect {
@@ -207,7 +231,7 @@ struct SheetPreview {
         return CGRect(x: left, y: top, width: x[b.column] - left, height: y[b.row] - top)
     }
 
-    private func draw(_ tile: CGRect, in context: CGContext) throws {
+    private func draw(_ tile: CGRect, in context: CGContext, characters: inout PDFTextMap.Characters) throws {
         // Binary search the sparse cell list for the first visible row of this page.
         var lo = 0, hi = cells.count
         while lo < hi {
@@ -262,9 +286,10 @@ struct SheetPreview {
                     c += 1
                 }
             }
-            drawText(value.text, numeric: value.rightAligned, style: style, box: textBox, context: context)
+            characters.add(value.text)
+            style.drawText(value.text, numeric: value.rightAligned, box: textBox, context: context)
         }
-        for object in drawings where object.frame.intersects(tile) { object.draw(context) }
+        for object in drawings where object.frame.intersects(tile) { object.draw(context, characters: &characters) }
     }
 
     private func drawBorder(_ edge: SheetCellStyle.Edge, _ side: String, _ box: CGRect, _ ctx: CGContext) {
@@ -281,51 +306,5 @@ struct SheetPreview {
         ctx.addLine(to: end)
         ctx.strokePath()
         ctx.restoreGState()
-    }
-
-    private func drawText(_ string: String, numeric: Bool, style: SheetCellStyle, box: CGRect, context: CGContext) {
-        let face = style.typeface
-        let align = style.horizontal ?? (numeric ? .right : .left)
-        let indent = CGFloat(style.indent) * face.size
-        var content = box.insetBy(dx: 2, dy: 0)
-        if align == .left { content.origin.x += indent }
-        content.size.width -= indent
-        guard content.size.width > 0 else { return }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = align
-        paragraph.lineBreakMode = style.wrap && !numeric ? .byWordWrapping : .byTruncatingTail
-        let base = face.family.flatMap { NSFont(name: $0, size: face.size) } ?? NSFont.systemFont(ofSize: face.size)
-        var traits: CTFontSymbolicTraits = []
-        if face.bold { traits.insert(.traitBold) }
-        if face.italic { traits.insert(.traitItalic) }
-        let font = CTFontCreateCopyWithSymbolicTraits(base, face.size, nil, traits, traits) ?? base
-        var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: face.color ?? NSColor.black,
-                                                         .paragraphStyle: paragraph]
-        if face.underlined { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-        if face.struck { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        var text = NSAttributedString(string: string, attributes: attributes)
-        let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine]
-        if numeric || !style.wrap {
-            let needed = text.size().width
-            if needed > content.width {
-                let ratio = (content.width - 0.5) / needed
-                if ratio >= (numeric ? 0.55 : 0.75) {
-                    attributes[.font] = CTFontCreateCopyWithAttributes(font, face.size * ratio, nil, nil)
-                    text = NSAttributedString(string: string, attributes: attributes)
-                }
-                // A clipped monetary amount could be mistaken for a different number.
-                if numeric && text.size().width > content.width {
-                    text = NSAttributedString(string: "###", attributes: attributes)
-                }
-            }
-        }
-        let height = text.boundingRect(with: content.size, options: options).height
-        let extra = max(0, content.height - height)
-        content.origin.y += style.vertical == "center" ? extra / 2 : style.vertical == "top" ? 0 : extra
-        content.size.height = max(1, content.height - (content.origin.y - box.origin.y))
-        context.saveGState()
-        context.clip(to: box)
-        text.draw(with: content, options: options)
-        context.restoreGState()
     }
 }

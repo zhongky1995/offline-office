@@ -8,7 +8,7 @@ async function startSlideEditor(initial, raw) {
         "body{display:flex;box-sizing:border-box;padding:32px;min-width:max-content;min-height:max-content}",
         "#paper{position:relative;margin:auto;flex:none;background:white;box-shadow:0 1px 6px #0003}",
         "#paper svg{display:block;-webkit-user-select:none}",
-        "#paper [data-edit]{cursor:text;outline:none;white-space:pre-wrap;caret-color:currentColor}",
+        "#paper [data-edit]{cursor:text;outline:none;caret-color:currentColor}",
         "#paper [data-edit],#paper [data-edit] *{-webkit-user-select:text}",
         "#paper [data-edit]::selection,#paper [data-edit] *::selection{background:#83d4cc99}",
         "#paper .object{cursor:move}",
@@ -68,10 +68,13 @@ async function startSlideEditor(initial, raw) {
         if (drag) endDrag(false);
         const w = (innerWidth - 64)/width, h = (innerHeight - 64)/height;
         scale = typeof zoom === "number" ? zoom*0.0075 : Math.max(0.075,Math.min(3.75,zoom==="width"?w:Math.min(w,h)));
-        svg.style.width = css(width*scale);
-        svg.style.height = css(height*scale);
-        paper.style.width = svg.style.width;
-        paper.style.height = svg.style.height;
+        // Keep the SVG viewport and foreignObject line boxes at export
+        // dimensions. Scale only the art, leaving drag handles in CSS pixels.
+        paper.style.width = css(width*scale);
+        paper.style.height = css(height*scale);
+        art.style.cssText = "width:100%;height:100%;overflow:clip";
+        svg.style.transformOrigin = "0 0";
+        svg.style.transform = "scale(" + scale + ")";
         outline();
         send("zoom",{percent:Math.round(scale/0.0075)});
     }
@@ -285,6 +288,9 @@ async function startSlideEditor(initial, raw) {
         width=svg.viewBox.baseVal.width; height=svg.viewBox.baseVal.height;
         for (const item of data.objects) bind(item);
         size();
+        // The detached stage cannot request web fonts until it is mounted.
+        await ready();
+        if (turn !== request) return;
         root.classList.remove("busy");
         send("ready",{});
     }

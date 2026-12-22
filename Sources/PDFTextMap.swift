@@ -48,21 +48,38 @@ enum PDFTextMap {
         return changed ? Data(lines.joined(separator:"\n").utf8) : nil
     }
 
-    static func repair(_ data: Data, pages: [[String:Any]]) -> Data {
-        guard pages.contains(where: { !($0["characters"] as? String ?? "").isEmpty }),
+    struct Characters {
+        fileprivate var values = Set<UInt16>()
+
+        mutating func add(_ string: String) {
+            for code in string.utf16 {
+                switch code {
+                case 0x2E80...0x2FDF, 0x3400...0x9FFF, 0xF900...0xFAFF: values.insert(code)
+                default: break
+                }
+            }
+        }
+    }
+
+    private struct FontUse {
+        let name: String
+        let map: Data
+        var pages: [Int]
+    }
+
+    static func repair(_ data: Data, pages: [Characters]) -> Data {
+        guard pages.contains(where: { !$0.values.isEmpty }),
               let provider = CGDataProvider(data:data as CFData),
               let pdf = CGPDFDocument(provider), pdf.numberOfPages == pages.count,
               let index = QuartzIndex(data) else { return data }
-        var updates = [Int:Data]()
-        var seen = Set<Int>()
-        for (i,info) in pages.enumerated() {
-            guard let text = info["characters"] as? String, !text.isEmpty,
-                  let page = pdf.page(at:i+1), let dictionary = page.dictionary else { continue }
-            let source = Set(text.utf16)
+        // A worksheet can share one subset across many pages. Resolve it
+        // only after collecting all its uses, including literal radicals.
+        var uses = [Int:FontUse]()
+        for i in pages.indices {
+            guard let page = pdf.page(at:i+1), let dictionary = page.dictionary else { continue }
             var resources, fonts: CGPDFDictionaryRef?
             guard CGPDFDictionaryGetDictionary(dictionary,"Resources",&resources), let resources,
                   CGPDFDictionaryGetDictionary(resources,"Font",&fonts), let fonts else { continue }
-            var cache = [String:[UInt16:UInt16]]()
             CGPDFDictionaryApplyBlock(fonts, { _,object,_ in
                 var font: CGPDFDictionaryRef?
                 var name: UnsafePointer<CChar>?
@@ -72,20 +89,27 @@ enum PDFTextMap {
                       CGPDFDictionaryGetName(font,"BaseFont",&name), let name,
                       CGPDFDictionaryGetStream(font,"ToUnicode",&stream), let stream else { return true }
                 let base = String(cString:name)
-                guard let id = index.maps[base], let suffix = base.split(separator:"+").last else { return true }
-                // A page-local decision must not change a shared font map.
-                guard seen.insert(id).inserted else {
-                    updates.removeValue(forKey:id)
-                    return true
+                guard let id = index.maps[base], let suffix = base.split(separator:"+").last,
+                      !suffix.hasPrefix(".") else { return true }
+                if uses[id] != nil {
+                    uses[id]?.pages.append(i)
+                } else if let bytes = CGPDFStreamCopyData(stream,&format) as Data? {
+                    uses[id] = FontUse(name:String(suffix),map:bytes,pages:[i])
                 }
-                guard !suffix.hasPrefix(".") else { return true }
-                let ps = String(suffix)
-                let replacements = cache[ps] ?? substitutions(fontName:ps,source:source)
-                cache[ps] = replacements
-                if !replacements.isEmpty, let bytes = CGPDFStreamCopyData(stream,&format) as Data?,
-                   let updated = corrected(bytes,using:replacements) { updates[id] = updated }
                 return true
             },nil)
+        }
+        var updates = [Int:Data]()
+        for (indices, group) in Dictionary(grouping:uses, by:{ $0.value.pages }) {
+            var source = pages[indices[0]].values
+            for i in indices.dropFirst() { source.formUnion(pages[i].values) }
+            guard !source.isEmpty else { continue }
+            var cache = [String:[UInt16:UInt16]]()
+            for (id,use) in group {
+                let replacements = cache[use.name] ?? substitutions(fontName:use.name,source:source)
+                cache[use.name] = replacements
+                updates[id] = corrected(use.map,using:replacements)
+            }
         }
         return index.appending(updates,to:data)
     }

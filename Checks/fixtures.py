@@ -225,3 +225,22 @@ office("扩展公式.xlsx", "xl/workbook.xml", {
 }, {"xl/workbook.xml":"spreadsheetml.sheet.main","xl/styles.xml":"spreadsheetml.styles",
     "xl/worksheets/sheet1.xml":"spreadsheetml.worksheet","xl/worksheets/sheet2.xml":"spreadsheetml.worksheet",
     "xl/tables/table1.xml":"spreadsheetml.table"})
+
+if "--export" in sys.argv:
+    # Use a single font subset on both printed pages, including a character
+    # whose Songti radical cannot be repaired by Unicode normalization.
+    for ext in ["xlsx", "pptx"]:
+        with ZipFile(root / ("样例." + ext)) as src, ZipFile(root / ("中文导出." + ext), "w", ZIP_DEFLATED) as dst:
+            for name in src.namelist():
+                data = src.read(name)
+                if name == "xl/styles.xml":
+                    data = data.replace(b'Arial', b'Songti SC')
+                elif name == "xl/worksheets/sheet1.xml":
+                    data = (data.decode().replace("华东","接口变化，又到付款日。").replace("华南","甲方与乙方")
+                            .replace("合并区","窗口与日期").replace('width="23"','width="36"')
+                            .replace("</worksheet>",'<rowBreaks><brk id="2" man="1"/></rowBreaks></worksheet>')).encode()
+                elif name.startswith("ppt/slides/slide") and name.endswith(".xml"):
+                    data = (data.decode().replace("方案摘要","接口变化，又到付款日。").replace("保留的页面","甲方与乙方  窗口")
+                            .replace('sz="4000"','sz="2500"')
+                            .replace("</a:rPr>",'<a:latin typeface="Songti SC"/><a:ea typeface="Songti SC"/></a:rPr>')).encode()
+                dst.writestr(name,data)

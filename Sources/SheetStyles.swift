@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 
 struct SheetCellStyle {
     struct Typeface {
@@ -10,15 +11,21 @@ struct SheetCellStyle {
         var struck = false
         var color: NSColor?
 
-        func font(at scale: CGFloat) -> NSFont {
-            let points = max(5, min(700, size * scale))
-            let base = family.flatMap {
-                NSFont(name: $0, size: points) ?? NSFontManager.shared.font(withFamily: $0, traits: [], weight: 5, size: points)
-            } ?? .systemFont(ofSize: points)
-            var traits: NSFontTraitMask = []
-            if bold { traits.insert(.boldFontMask) }
-            if italic { traits.insert(.italicFontMask) }
-            return traits.isEmpty ? base : NSFontManager.shared.convert(base, toHaveTrait: traits)
+        // Use the same thread-safe Core Text lookup for screen and print.
+        private static let substitutes = [
+            "宋体":"Songti SC", "simsun":"Songti SC", "新宋体":"Songti SC",
+            "黑体":"Heiti SC", "simhei":"Heiti SC", "仿宋":"STFangsong", "fangsong":"STFangsong",
+            "楷体":"Kaiti SC", "kaiti":"Kaiti SC", "微软雅黑":"PingFang SC", "microsoft yahei":"PingFang SC"
+        ]
+        var font: NSFont {
+            let base = family.flatMap { name in
+                NSFont(name:name,size:size) ?? Self.substitutes[name.lowercased()].flatMap { NSFont(name:$0,size:size) }
+            } ?? NSFont.systemFont(ofSize:size)
+            var traits: CTFontSymbolicTraits = []
+            if bold { traits.insert(.traitBold) }
+            if italic { traits.insert(.traitItalic) }
+            guard !traits.isEmpty else { return base }
+            return CTFontCreateCopyWithSymbolicTraits(base,size,nil,traits,traits) ?? base
         }
     }
 
@@ -257,5 +264,57 @@ final class SheetStyles {
             }
             return NSColor(srgbRed: shade(red), green: shade(green), blue: shade(blue), alpha: 1)
         }
+    }
+}
+
+// Measure in print points before applying the view's zoom. Ordinary,
+// frozen and merged cells use the same line breaks and amount safeguards.
+extension SheetCellStyle {
+    func drawText(_ string: String, numeric: Bool, box frame: CGRect, context: CGContext,
+                  zoom: CGFloat = 1, header: Bool = false) {
+        guard !string.isEmpty, zoom > 0 else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.translateBy(x:frame.minX,y:frame.minY)
+        context.scaleBy(x:zoom,y:zoom)
+        let box = CGRect(x:0,y:0,width:frame.width / zoom,height:frame.height / zoom)
+        context.clip(to:box)
+        let style = self
+        let face = style.typeface
+        let align = style.horizontal ?? (numeric ? .right : .left)
+        let indent = CGFloat(style.indent) * face.size
+        var content = box.insetBy(dx: 2, dy: 0)
+        if align != .right { content.origin.x += indent }
+        content.size.width -= indent
+        guard content.size.width > 0 else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = align
+        paragraph.lineBreakMode = style.wrap && !numeric ? .byWordWrapping : .byTruncatingTail
+        let font = header ? NSFont.monospacedDigitSystemFont(ofSize:10,weight:.medium) : face.font
+        var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: header ? NSColor.secondaryLabelColor : face.color ?? NSColor.black,
+                                                         .paragraphStyle: paragraph]
+        if face.underlined { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+        if face.struck { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        var text = NSAttributedString(string: string, attributes: attributes)
+        let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine]
+        if !header && (numeric || !style.wrap) {
+            let needed = text.size().width
+            if needed > content.width {
+                let ratio = (content.width - 0.5) / needed
+                if ratio >= (numeric ? 0.55 : 0.75) {
+                    attributes[.font] = CTFontCreateCopyWithAttributes(font, face.size * ratio, nil, nil)
+                    text = NSAttributedString(string: string, attributes: attributes)
+                }
+                // A clipped monetary amount could be mistaken for a different number.
+                if numeric && text.size().width > content.width {
+                    text = NSAttributedString(string: "###", attributes: attributes)
+                }
+            }
+        }
+        let height = text.boundingRect(with: content.size, options: options).height
+        let extra = max(0, content.height - height)
+        content.origin.y += header || ["center","distributed","justify"].contains(style.vertical) ? extra / 2 : style.vertical == "top" ? 0 : extra
+        content.size.height = max(1, content.height - (content.origin.y - box.origin.y))
+        text.draw(with: content, options: options)
     }
 }

@@ -320,6 +320,18 @@ func checkLayout(_ url: URL) throws {
               "unsaved filter and edited value")
     try check(try FileVersion(url) == version, "preview must not save the working copy")
 
+    // A 110pt merged label fits on the next page, but not in the
+    // remaining 58pt here. It must not be clipped or extracted twice.
+    let split = try Workbook(url)
+    for (row,height) in [(1,350),(2,350),(3,50),(4,60)] {
+        _ = try split.resizeRow(row,to:CGFloat(height),sheet:1)
+    }
+    try split.edit(CellAddress("A3")!, sheet:1, text:"Merged", kind:.text)
+    try split.merge(GridSelection(CellAddress("A3")!,CellAddress("B4")!),sheet:1)
+    let pages = try sheetPDF(split,1)
+    try check(pages.pageCount == 2 && pages.page(at:1)?.string?.contains("Merged") == true &&
+              pages.findString("Merged",withOptions:[]).count == 1, "keep merged label on one page")
+
     // Put a hidden sheet before the target, define a bounded print area and an explicit page break.
     let package = try OfficePackage(url)
     let main = try package.xml("xl/workbook.xml")

@@ -714,6 +714,9 @@ final class Worksheet {
     }
 
     static let rowResizeLimits: ClosedRange<CGFloat> = 8...409
+    // Column storage and drag sizes use 96-dpi pixels. Row heights and
+    // type sizes already use 72-dpi points.
+    static let pointsPerColumnUnit: CGFloat = 72.0 / 96.0
     static let columnResizeLimits: ClosedRange<CGFloat> = 12...1_785
 
     private static func widthInPoints(_ value: CGFloat) -> CGFloat { max(6, floor(value * 7 + 0.5)) }
