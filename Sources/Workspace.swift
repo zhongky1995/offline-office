@@ -476,7 +476,7 @@ final class Workspace: ObservableObject {
 
     func wordReadOnlyHint() {
         message = reviewView == .original ? "修订前仅供对照，请切回「正文」编辑。" :
-            "这段内容含特殊排版或标记，暂时只读。可点击其他正文段落编辑。"
+            "此处为只读对象或受保护内容。请点击旁边的正文编辑。"
     }
 
     func wordVisiblePage(_ page: Int) { if pdfPage != page { pdfPage = page } }

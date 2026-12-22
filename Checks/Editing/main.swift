@@ -752,6 +752,44 @@ func typeText(_ i: Int, _ start: Int, _ end: Int, _ replacement: String) {
     """, ["i":i,"start":start,"end":end,"value":replacement])
     expect(result.hasPrefix("[true,"), "input delivered")
 }
+// Click an inline editable span, not the enclosing paragraph or image.
+let imagePage = w.wordCanvas!.view
+let imageBytes = try WordDocument(docx).package.data("word/media/sample.png")
+let pointJSON = js("""
+    const host = document.querySelector('[data-ld="6"][data-part="1"]');
+    if (!host || host.textContent !== "图片后" || document.querySelector('img')?.isContentEditable) return "[]";
+    host.scrollIntoView({block:"center"});
+    const r = host.getBoundingClientRect();
+    return JSON.stringify([r.left + 1, r.top + r.height/2]);
+""")
+let xy = try JSONDecoder().decode([CGFloat].self,from:Data(pointJSON.utf8))
+expect(xy.count == 2,"text and image in one run")
+pause(0.25)
+let location = imagePage.convert(CGPoint(x:xy[0]*imagePage.pageZoom,y:xy[1]*imagePage.pageZoom),to:nil)
+win.makeFirstResponder(imagePage)
+for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+    let mouse = NSEvent.mouseEvent(with:kind,location:location,modifierFlags:[],
+        timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:win.windowNumber,context:nil,
+        eventNumber:1,clickCount:1,pressure:1)!
+    if kind == .leftMouseDown { imagePage.mouseDown(with:mouse) } else { imagePage.mouseUp(with:mouse) }
+    pause(0.1)
+}
+expect(js("return document.activeElement.dataset.part") == "1","click next to inline picture")
+if let input = imagePage as? NSTextInputClient {
+    let insertion = NSRange(location:NSNotFound,length:0)
+    input.setMarkedText("xin",selectedRange:NSRange(location:3,length:0),replacementRange:insertion)
+    pause(0.1)
+    input.insertText("新",replacementRange:insertion)
+}
+waitFor { w.isDirty }
+expect(w.save(),"IME after picture")
+let editedImage = try WordDocument(docx)
+expect(try editedImage.package.data("word/media/sample.png") == imageBytes &&
+    editedImage.cursorPage().lines[6].regions.map(\.text) == ["图片前","新图片后"],"image and both labels preserved")
+w.undo()
+waitFor { !w.isDirty || js("return document.querySelector('[data-ld=\"6\"][data-part=\"1\"]')?.textContent") == "图片后" }
+expect(w.save(),"save restored picture caption")
+print("Word single click and Chinese input after inline picture OK")
 typeText(1, 3, 5, "编辑🌱")
 waitFor { w.isDirty }
 typeText(2, 9, 13, "新项目")
@@ -773,8 +811,11 @@ w.findText = "单元格"
 w.find()
 waitFor { w.findCount == 1 }
 w.closeFind()
+let paperWidthJS = "return String(document.querySelector('section.docx').getBoundingClientRect().width)"
+let initialWidth = Double(js(paperWidthJS))!
 w.setZoom(140)
-expect(w.wordCanvas!.view.pageZoom > 1, "page magnification")
+expect(w.wordCanvas!.view.pageZoom == 1 && abs(Double(js(paperWidthJS))! / initialWidth - 1.4) < 0.001,
+       "magnify paper without changing WebKit layout")
 w.setZoom(100)
 typeText(1, 7, 7, "\n")
 pause(0.85)

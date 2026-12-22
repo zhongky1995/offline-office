@@ -7,32 +7,32 @@
 <p align="center">在 Mac 上离线处理 Word、Excel、PowerPoint 和 PDF。改完按 <kbd>⌘</kbd> <kbd>S</kbd>，保存当前可编辑文件。</p>
 
 <p align="center">
-  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.7/coffice-0.6.7-macOS-universal.dmg"><strong>下载 coffice 0.6.7 通用版 DMG（5.9 MB）</strong></a>
-  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.7">发布说明与校验值</a>
+  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.10/coffice-0.6.10-macOS-universal.dmg"><strong>下载 coffice 0.6.10 通用版 DMG（6.1 MB）</strong></a>
+  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.10">发布说明与校验值</a>
   · <a href="https://github.com/zhongky1995/offline-office/issues">反馈问题</a>
 </p>
 
 <p align="center">macOS 13+ · Apple 芯片和 Intel · 无需账号 · 无需安装 LibreOffice</p>
 
-**0.6.7 默认显示 Word 正文。** 打开普通 `.docx`，单击文字就能输入，选中一段文字可以直接替换，按 **⌘S** 保存。用制表符对齐的段落也可以改了。需要核对合同改动时再点「审阅」。
+**0.6.10 改进了 Word 编辑、分页和 PDF 导出。** 同一段里有图片、脚注或自动页码时，可以分别修改它们前后的正文。放大查看合同不再改变分页。修复了部分中文字体导出 PDF 后，文字看起来正确、复制或搜索却不匹配的问题。
 
-[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [Word 正文编辑](#word-正文编辑) · [合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
+[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [Word 正文编辑](#word-正文编辑) · [排版与 PDF 导出](#word-排版与-pdf-导出) · [合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
 
 ## 安装与升级
 
-1. [下载 coffice 0.6.7 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.7/coffice-0.6.7-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
+1. [下载 coffice 0.6.10 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.10/coffice-0.6.10-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
 2. 升级前先确认文档已保存，按 **⌘Q** 完全退出旧版 coffice。打开 DMG，将 **coffice.app** 拖到 **Applications（应用程序）**。Finder 询问时选择「替换」。
-3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.7**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
+3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.10**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
 
 > **首次打开**　应用使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256，再参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
 
 <details>
 <summary>如何核对下载文件，或从「本地文档」升级</summary>
 
-若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.7 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.7)上的 SHA-256 比对。若不一致，请勿安装。
+若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.10 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.10)上的 SHA-256 比对。若不一致，请勿安装。
 
 ```sh
-shasum -a 256 ~/Downloads/coffice-0.6.7-macOS-universal.dmg
+shasum -a 256 ~/Downloads/coffice-0.6.10-macOS-universal.dmg
 ```
 
 从「本地文档」升级时，Finder 不会自动替换旧文件名。确认新版工作正常后，可将「应用程序」中的 `本地文档.app` 移到废纸篓。更换应用名称不会影响已有文件。
@@ -80,7 +80,18 @@ shasum -a 256 ~/Downloads/coffice-0.6.7-macOS-universal.dmg
 2. 在同一段选中文字，可以替换文字、调整字号或切换粗体、斜体和下划线。用「导航」查看缩略图和标题目录。
 3. 文件已有修订时，默认显示修改后的正文，保留修订和批注。如果工具栏的「记录修订」已经开启，新输入仍会留痕。要直接修改，请先关闭这个开关。
 
-**点击后没有光标？** 先看工具栏是否处于「修订前（只读）」，切回「正文」即可继续编辑。0.6.7 修复了含制表符或普通手动换行的段落无法输入的问题。普通编辑也能改简单链接的显示文字，请把链接和相邻正文分开修改。含域、嵌入图片、分页符或复杂标记的段落可能只读，点击后留意底部提示。尚未确认的他人插入内容，需要先接受或拒绝该条修订。
+**文字旁边有图片、分页符或自动字段时怎么改？** 单击对象左侧或右侧的正文，分开修改。例如，要改「签字人 [签名图片] 签署日期」中的日期，只选中图片右侧的文字即可。普通编辑也支持修改简单链接的显示文字。请分别编辑链接和相邻正文。
+
+**点击后没有光标？** 先确认已从「修订前（只读）」切回「正文」。目录、自动页码、锁定控件和受保护的内容仍只读。他人插入的待处理文字需先接受或拒绝该条修订。混有对象的段落暂不支持跨对象替换或回车拆段。
+
+### Word 排版与 PDF 导出
+
+- **核对版面**　编辑和导出共用分页规则。用 **⌘+**、**⌘−** 或「显示 → 适合页宽」查看细节，缩放不会重新换行。正文变长或变短时，后面的内容仍会重新分页。
+- **检查表格**　coffice 会按原稿的制表位绘制填空横线，读取固定列宽和最小行高。跨页表格可以重复显示原稿指定的表头。要改表头文字，请回到表格开头。
+- **导出文件**　先按 **⌘S** 保存，再点「导出 PDF…」。有待处理修订时，可选「正文 PDF…」或「红线版 PDF…」。导出后可在 PDF 阅读器中查找关键词，或选中文字复制。
+- **旧 PDF 复制出错**　如果从旧版导出的 PDF 复制「接口」得到「接又」，请用 0.6.10 重新打开 Word 原稿并导出。新版按原文和字体核对汉字编码，不会自动改写已有 PDF。复制并排的日期或多列表格时，阅读器可能按列读取，建议分栏选取。
+
+字体缺失、浮动图片、分栏和复杂分节仍可能使分页与 Microsoft Word 不同。对版式要求严格时，请在发出前核对表头、签字区和附件起始页。
 
 ### Word 合同审阅
 
@@ -212,7 +223,7 @@ open dist/coffice.app
 ./Checks/run.sh                     # 文件读写、预览、重算、搜索和保存冲突
 ./Checks/run.sh --calculation-only  # 仅测试 Excel 公式重算
 ./Checks/editing.sh                 # 旧格式转换、原件保护、多窗口、格式刷、原页编辑和保存
-./Checks/review.sh                  # DOCX 修订、批注回复、版本对比和 PDF 输出
+./Checks/review.sh                  # DOCX 编辑、修订与批注、分页、PDF 中文复制和查找
 ```
 
 旧版 Excel 转换按需加载随包的 SheetJS CE。Excel 使用内置 IronCalc 重算，使用 Core Graphics 和 PDFKit 生成分页预览。Word 和 PowerPoint 使用系统 WebKit 与随包组件排版，限制文档脚本、外部导航和远程资源加载。具体实现和依赖版本见[开发说明](docs/development.md)。

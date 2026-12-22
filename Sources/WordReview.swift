@@ -154,10 +154,10 @@ final class WordReview {
         return wrapper.child("r")
     }
 
-    func hasStructuralChange(_ p: XMLElement) -> Bool {
+    func hasStructuralChange(_ p: XMLElement, includeRunChanges: Bool = true) -> Bool {
         if let props = p.child("pPr"),
            props.hasDescendant("ins") || props.hasDescendant("del") || props.hasDescendant("pPrChange") { return true }
-        if p.hasDescendant("rPrChange") { return true }
+        if includeRunChanges && p.hasDescendant("rPrChange") { return true }
         var parent = p.parent as? XMLElement
         while let ancestor = parent, ancestor.tag != "body" {
             if let props = ancestor.child("trPr"), props.child("ins") != nil || props.child("del") != nil { return true }

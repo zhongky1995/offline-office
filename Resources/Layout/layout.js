@@ -15,6 +15,13 @@ body {margin:0; background:white; font-variant-ligatures:none; font-family:"Time
 body > svg {display:block}
 section.docx {margin:0 0 12px; width:595pt; min-height:842pt; padding:72pt; box-shadow:none}
 section.docx > * {flex-shrink:0}
+section.docx > footer {display:flex;flex-direction:column;justify-content:flex-end}
+section.docx article p {white-space:pre-wrap;overflow-wrap:anywhere}
+section.docx .docx-tab-stop {display:inline-block;position:relative;width:0;height:0;line-height:0;vertical-align:bottom}
+section.docx .docx-tab-stop[data-leader]:not([data-leader="none"])::after {content:"";position:absolute;left:0;right:0;bottom:.18em;border-bottom:.45pt solid currentColor}
+section.docx .docx-tab-stop:is([data-leader="dot"],[data-leader="middleDot"])::after {border-bottom-style:dotted}
+section.docx .docx-tab-stop[data-leader="hyphen"]::after {border-bottom-style:dashed}
+section.docx .docx-tab-stop[data-leader="heavy"]::after {border-bottom-width:1.5pt}
 section.docx ins,section.docx ins * {color:#005ba8!important;text-decoration:underline!important}
 section.docx del,section.docx del * {color:#b32130!important;text-decoration:line-through!important}
 section.docx del + ins::before {content:"→";display:inline-block;color:#555;text-decoration:none;margin:0 .18em;font:normal .9em system-ui}
@@ -69,32 +76,37 @@ function pageFields(xml) {
     const doc = new DOMParser().parseFromString(xml, "application/xml");
     const w = doc.documentElement.namespaceURI;
     const field = code => /^\s*(PAGE|NUMPAGES)\b/i.exec(code)?.[1].toUpperCase();
-    function number(code) {
+    function number(code, source) {
         const run = doc.createElementNS(w, "w:r"), text = doc.createElementNS(w, "w:t");
         text.textContent = token + code + "_";
+        const formatting = [...source.children].find(n => n.localName === "rPr");
+        if (formatting) run.append(formatting.cloneNode(true));
         run.append(text);
         return run;
     }
     for (const simple of [...doc.getElementsByTagNameNS(w, "fldSimple")]) {
         const code = field(simple.getAttributeNS(w, "instr"));
-        if (code) simple.replaceWith(number(code));
+        if (code) simple.replaceWith(number(code,simple.getElementsByTagNameNS(w,"r")[0] || simple));
     }
     for (const p of doc.getElementsByTagNameNS(w, "p")) {
         let runs = [], instruction = "", depth = 0;
         for (const run of [...p.children]) {
-            const type = run.getElementsByTagNameNS(w, "fldChar")[0]?.getAttributeNS(w, "fldCharType");
-            if (type === "begin") depth++;
-            if (!depth) continue;
-            runs.push(run);
-            instruction += run.getElementsByTagNameNS(w, "instrText")[0]?.textContent || "";
-            if (type === "end" && --depth === 0) {
-                const code = field(instruction);
-                if (code) {
-                    runs[0].before(number(code));
-                    runs.forEach(r => r.remove());
+            // Some producers store begin, instruction and end in one run.
+            if (depth) runs.push(run);
+            for (const child of [...run.children]) {
+                const type = child.localName === "fldChar" && child.getAttributeNS(w,"fldCharType");
+                if (type === "begin" && depth++ === 0) runs.push(run);
+                if (!depth) continue;
+                if (child.localName === "instrText") instruction += child.textContent;
+                if (type === "end" && --depth === 0) {
+                    const code = field(instruction);
+                    if (code) {
+                        runs[0].before(number(code,runs[0]));
+                        runs.forEach(r => r.remove());
+                    }
+                    runs = [];
+                    instruction = "";
                 }
-                runs = [];
-                instruction = "";
             }
         }
     }
@@ -105,10 +117,23 @@ function pageFields(xml) {
 function splitBlock(block, bottom) {
     if (block.tagName === "TABLE") {
         const rows = [...block.rows];
-        const end = rows.findIndex(row => row.getBoundingClientRect().bottom > bottom);
+        let end = rows.findIndex(row => row.getBoundingClientRect().bottom > bottom);
         if (end <= 0) return;
+        // Back up to a complete group of vertically merged cells.
+        for (let i = end - 1; i >= 0; i--)
+            if ([...rows[i].cells].some(cell => i + cell.rowSpan > end)) end = i;
+        const headers = rows.findIndex(row => !row.classList.contains("ld-header"));
+        if (headers < 0 || end <= headers) return;
         const tail = block.cloneNode(false);
         for (const col of block.querySelectorAll(":scope > colgroup")) tail.append(col.cloneNode(true));
+        for (const row of rows.slice(0,headers)) {
+            const copy = row.cloneNode(true);
+            copy.inert = true;
+            for (const node of copy.querySelectorAll("[data-ld],[data-review],[id],[contenteditable]")) {
+                for (const key of ["data-ld","data-review","id","contenteditable"]) node.removeAttribute(key);
+            }
+            tail.append(copy);
+        }
         tail.append(...rows.slice(end));
         return tail;
     }
@@ -158,11 +183,20 @@ function paginate(page) {
         article.append(block);
         const overflow = page.getBoundingClientRect().height - height;
         if (overflow <= 1) continue;
-        const tail = splitBlock(block, block.getBoundingClientRect().bottom - overflow);
+        const keepLines = article.childElementCount > 1 && block.classList.contains("ld-keep-lines");
+        const tail = !keepLines && splitBlock(block, block.getBoundingClientRect().bottom - overflow);
         if (tail) blocks.push(tail);
         else if (article.childElementCount > 1) {
             block.remove();
             blocks.push(block);
+            // Move a heading with its following block, but never create an
+            // empty page if a keep chain itself is longer than the paper.
+            let from = article.lastElementChild;
+            while (from?.classList.contains("ld-keep-next")) from = from.previousElementSibling;
+            while (from && article.lastElementChild !== from) {
+                blocks.push(article.lastElementChild);
+                article.lastElementChild.remove();
+            }
         } // Keep indivisible oversize objects intact, on a taller page.
         if (!blocks.length) break;
         if (++count > 2000) throw Error("Too many pages");
@@ -189,6 +223,167 @@ function omittedParagraph(p, mode) {
         ![...props.children].some(el => el.localName === "sectPr");
 }
 
+// Project cached results and legacy inline characters for display only.
+// Never evaluate instructions or replace the original field definitions.
+function displayWordControls(xml) {
+    const ns = xml.documentElement.namespaceURI;
+    let changed = false;
+    // docx-preview reads val for tblLayout, OOXML stores it in type.
+    for (const layout of xml.getElementsByTagNameNS(ns,"tblLayout")) {
+        const type = layout.getAttributeNS(ns,"type");
+        if (type) {
+            layout.setAttributeNS(ns,"w:val",type);
+            changed = true;
+        }
+    }
+    // In the reference renderer the minimum writing area still has cell
+    // insets above and below it. CSS tr height already includes both.
+    for (const height of xml.getElementsByTagNameNS(ns,"trHeight")) {
+        const rule = height.getAttributeNS(ns,"hRule") || "atLeast";
+        const min = Number(height.getAttributeNS(ns,"val"));
+        if (rule !== "atLeast" || !(min > 0)) continue;
+        const row = height.parentElement?.parentElement;
+        const child = (el,key) => el && [...el.children].find(n => n.localName === key);
+        const defaults = child(child(row?.parentElement,"tblPr"),"tblCellMar");
+        let padding = 0;
+        for (const cell of row?.children || []) {
+            if (cell.localName !== "tc") continue;
+            const margins = child(child(cell,"tcPr"),"tcMar");
+            const inset = edge => {
+                const m = child(margins,edge) || child(defaults,edge);
+                return m?.getAttributeNS(ns,"type") === "dxa" ? Number(m.getAttributeNS(ns,"w")) || 0 : 0;
+            };
+            padding = Math.max(padding,inset("top") + inset("bottom"));
+        }
+        if (padding) {
+            height.setAttributeNS(ns,"w:val",String(min + padding));
+            changed = true;
+        }
+    }
+    // An empty on/off element means enabled, including <w:tblHeader/>.
+    for (const flag of xml.getElementsByTagNameNS(ns,"tblHeader")) {
+        if (!flag.hasAttributeNS(ns,"val")) {
+            flag.setAttributeNS(ns,"w:val","1");
+            changed = true;
+        }
+    }
+    for (const tag of ["fldSimple", "cr", "noBreakHyphen", "softHyphen"]) {
+        for (const el of [...xml.getElementsByTagNameNS(ns,tag)]) {
+            if (tag === "fldSimple") {
+                if (el.parentElement?.localName !== "p") continue;
+                el.replaceWith(...el.childNodes);
+            } else {
+                if (el.parentElement?.localName !== "r") continue;
+                const replacement = xml.createElementNS(ns,tag === "cr" ? "w:br" : "w:t");
+                if (tag !== "cr") replacement.textContent = tag === "noBreakHyphen" ? "\u2011" : "\u00ad";
+                el.replaceWith(replacement);
+            }
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Work on docx-preview's transient model. Its experimental tabs run on a
+// timer, after pagination and sometimes after a PDF snapshot. Keep a marker
+// in each run instead so both renderers can measure the final fonts first.
+function preparePaper(model) {
+    const paragraphs = [];
+    const styles = new Map((model.stylesPart?.styles || []).map(s => [s.id, s.paragraphProps]));
+    const add = (node, cls) => node.className = [node.className,cls].filter(Boolean).join(" ");
+    function visit(node, p) {
+        if (node.type === "paragraph") {
+            p = node;
+            const style = styles.get(node.styleName);
+            const spacing = node.lineSpacing;
+            if (spacing?.line > 0 && spacing.lineRule === "atLeast")
+                node.cssStyle["line-height"] = "max(1.15em," + spacing.line/20 + "pt)";
+            if (spacing?.lineRule === "exact") {
+                // A paragraph's invisible default-font strut can increase an
+                // exact line box even when every visible run uses a smaller font.
+                const runs = node.children.filter(c => c.type === "run");
+                for (const key of ["font-size","font-family"]) {
+                    const value = runs[0]?.cssStyle?.[key];
+                    if (value && runs.every(r => r.cssStyle?.[key] === value)) node.cssStyle[key] = value;
+                }
+            }
+            if (node.keepNext ?? style?.keepNext) add(node,"ld-keep-next");
+            if (node.keepLines ?? style?.keepLines) add(node,"ld-keep-lines");
+        } else if (node.type === "table" && node.cssStyle?.["table-layout"] === "fixed" &&
+                   (!node.cssStyle.width || node.cssStyle.width === "auto") && node.columns?.length) {
+            // CSS ignores fixed layout on auto-width tables. Use the authored
+            // grid, otherwise cell padding redistributes the column widths.
+            const widths = node.columns.map(c => parseFloat(c.width));
+            if (widths.every(w => w > 0 && isFinite(w)))
+                node.cssStyle.width = widths.reduce((sum,w) => sum + w, 0) + "pt";
+        } else if (node.type === "row" && node.isHeader) {
+            add(node,"ld-header");
+        } else if (node.type === "tab" && p) {
+            node.type = "bookmarkStart";
+            node.name = token + "tab" + paragraphs.length;
+            paragraphs.push(p);
+        }
+        for (const child of node.children || []) visit(child, p);
+    }
+    visit(model.documentPart.body);
+    return paragraphs;
+}
+
+function paperTabs(surface, paragraphs) {
+    const groups = new Map();
+    const prefix = token + "tab";
+    for (const tab of surface.querySelectorAll('span[id^="' + prefix + '"]')) {
+        const p = tab.closest("p"), props = paragraphs[Number(tab.id.slice(prefix.length))];
+        tab.removeAttribute("id");
+        tab.className = "docx-tab-stop";
+        tab.textContent = "\u00a0"; // one UTF-16 unit, like the original tab
+        if (!p || !props) continue;
+        if (!groups.has(p)) {
+            const stops = (props.tabs || []).map(t => ({...t, x:parseFloat(t.position) / .75}))
+                .filter(t => t.style !== "clear" && t.style !== "bar" && isFinite(t.x)).sort((a,b) => a.x-b.x);
+            groups.set(p,{p, stops, tabs:[]});
+        }
+        groups.get(p).tabs.push(tab);
+    }
+    return [...groups.values()];
+}
+
+function alignTabs(groups, spacing) {
+    const step = parseFloat(spacing) / .75 || 48;
+    // Read all first stops, then write their widths together, and so on.
+    // The stop origin is the text area, before the paragraph's left indent.
+    for (let i = 0; groups.length; i++) {
+        const widths = [];
+        for (const {p, tabs, stops} of groups) {
+            const tab = tabs[i], box = p.getBoundingClientRect();
+            const left = box.left - parseFloat(getComputedStyle(p).marginLeft);
+            const x = tab.getBoundingClientRect().left - left;
+            const stop = stops.find(t => t.x > x + .5);
+            let target = stop?.x ?? (Math.floor((x + .5) / step) + 1) * step;
+            if (["right","end","center","decimal"].includes(stop?.style)) {
+                const range = document.createRange();
+                range.selectNodeContents(p);
+                range.setStartAfter(tab);
+                if (tabs[i+1]) range.setEndBefore(tabs[i+1]);
+                if (stop.style === "decimal") {
+                    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+                    for (let n; (n = walker.nextNode()); ) {
+                        const at = n.data.indexOf(".");
+                        if (at >= 0 && range.isPointInRange(n,at)) { range.setEnd(n,at); break; }
+                    }
+                }
+                target -= range.getBoundingClientRect().width / (stop.style === "center" ? 2 : 1);
+            }
+            widths.push([tab,Math.max(0,Math.min(target,box.right-left-.25)-x),stop?.leader]);
+        }
+        for (const [tab,width,leader] of widths) {
+            tab.style.width = width + "px";
+            if (leader) tab.dataset.leader = leader;
+        }
+        groups = groups.filter(g => g.tabs.length > i+1);
+    }
+}
+
 async function wordPages(bytes, live = null, surface = root, styles = document.createElement("div")) {
     const mode = live?.mode || (typeof reviewMode === "string" ? reviewMode : "final");
     JSZip.loadAsync = async input => {
@@ -203,12 +398,12 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
             markParagraphs(zip, live);
             editingArchive = zip;
         }
-        if (!live && mode !== "markup" && zip.file("word/document.xml")) {
+        if (!live && zip.file("word/document.xml")) {
             const part = zip.file("word/document.xml");
             const xml = new DOMParser().parseFromString(await part.async("string"),"application/xml");
             const ns = xml.documentElement.namespaceURI;
             const paragraphs = [...xml.getElementsByTagNameNS(ns,"p")].filter(p => omittedParagraph(p,mode));
-            if (paragraphs.length) {
+            if (displayWordControls(xml) || paragraphs.length) {
                 for (const p of paragraphs) p.remove();
                 zip.file(part.name,new XMLSerializer().serializeToString(xml));
             }
@@ -227,9 +422,13 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
         return zip;
     };
     if (!live) document.head.append(styles);
-    const model = await docx.renderAsync(bytes, surface, styles, {
-        renderChanges:true, inWrapper:false, useBase64URL:!!live, experimental:true, renderAltChunks:false, ignoreLastRenderedPageBreak:true
-    });
+    const options = {
+        renderChanges:true, inWrapper:false, useBase64URL:!!live, renderAltChunks:false, ignoreLastRenderedPageBreak:true
+    };
+    const model = await docx.parseAsync(bytes, options);
+    const paragraphs = preparePaper(model);
+    for (const node of await docx.renderDocument(model, options))
+        (node.nodeName === "STYLE" ? styles : surface).append(node);
     for (const node of surface.querySelectorAll("del,ins")) {
         const deleted = node.localName === "del";
         if (mode !== "markup") {
@@ -244,6 +443,7 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
             node.setAttribute("aria-label","删除 " + node.dataset.old);
         }
     }
+    const tabs = paperTabs(surface, paragraphs);
     if (live) bindParagraphs(surface, live);
     surface.querySelectorAll("a").forEach(a => a.removeAttribute("href"));
     const headingClasses = new Map();
@@ -252,6 +452,7 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
         if (level >= 0 && level < 9 && style.cssName) headingClasses.set(style.cssName, level);
     }
     await ready();
+    alignTabs(tabs, model.settingsPart?.settings?.defaultTabStop);
     for (const page of surface.querySelectorAll("section.docx")) paginate(page);
     const pages = [...surface.querySelectorAll("section.docx")];
     for (const [i, page] of pages.entries()) {
@@ -272,7 +473,9 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
                 }
             }
         }
-        return {y, width, height, headings};
+        // Only the distinct source characters are needed for PDF font maps.
+        const characters = live ? "" : [...new Set(page.textContent.match(/[\u2E80-\u2FDF\u3400-\u9FFF\uF900-\uFAFF]/g))].join("");
+        return {y, width, height, headings, characters};
     });
 }
 

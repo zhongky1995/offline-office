@@ -47,7 +47,6 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             guard let self, self.fit != .manual else { return }
             self.fitPage(self.fit)
         }
-        view.pageZoom = 0.75
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.count == 0 else { return }
             self.workspace?.wordSurfaceFailed()
@@ -97,12 +96,17 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private func payload(serial: Int? = nil, caret: Int? = nil) -> [String: Any] {
         let source = map.text.string as NSString
         let lines: [Any] = map.lines.map { line -> Any in
-            if line.editable { return source.substring(with: line.range) }
+            if line.hasText { return source.substring(with: line.range) }
             return NSNull()
         }
         let review = workspace?.reviewView ?? .final
         var result: [String: Any] = ["mode": review.mode, "comments": doc.review.marks, "epoch": epoch, "force": serial == nil, "path": doc.mainPart,
-                                     "xml": doc.documentXML, "lines": lines]
+                                     "xml": doc.documentXML, "lines": lines, "scale": scale]
+        var regions: [String:[[Int]]] = [:]
+        for (i,line) in map.lines.enumerated() where !line.regions.isEmpty {
+            regions[String(i)] = line.regions.map(\.descriptor)
+        }
+        result["regions"] = regions
         if let serial { result["serial"] = serial }
         if let caret, let i = map.lines.firstIndex(where: { NSMaxRange($0.range) >= caret }) {
             let offset = max(0, caret - map.lines[i].range.location)
@@ -137,9 +141,11 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         if count > 0 { run("wordPage.find(query,direction)", ["query": text, "direction": direction]) }
     }
 
+    private var scale = 0.75
     func zoom(_ percent: Int) {
         fit = .manual
-        view.pageZoom = CGFloat(percent) * 0.0075
+        scale = Double(percent) * 0.0075
+        if loaded { run("globalThis.wordPage?.zoom(scale)", ["scale": scale]) }
     }
 
     func fitPage(_ mode: PageZoom) {
@@ -158,7 +164,7 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let j = body["through"] as? Int ?? i
         guard map.lines.indices.contains(i), map.lines.indices.contains(j), i <= j else { throw conflict }
         let a = map.lines[i], b = map.lines[j]
-        guard a.editable && b.editable, (0...a.range.length).contains(start),
+        guard a.hasText && b.hasText, (0...a.range.length).contains(start),
               (0...b.range.length).contains(end), i != j || start <= end else { throw conflict }
         if edit {
             let source = map.text.string as NSString
@@ -196,7 +202,7 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
                 guard w.reviewView != .original else { throw OfficeError("修订前的内容仅供对照，请切回「正文」编辑。") }
                 let target = try range(body, edit: true)
                 try w.typeWord(insert, range: target, page: map)
-                if !map.applyInline(insert, range: target) { map = doc.cursorPage() }
+                if !map.applyInline(insert, range: target, tracking: doc.review.tracking) { map = doc.cursorPage() }
             } catch {
                 w.cursorWarning(error)
                 redraw(doc)
@@ -209,8 +215,11 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         case "redo": w.undo(true)
         case "readonly": w.wordReadOnlyHint()
         case "warn":
-            let multi = body["reason"] as? String == "range"
-            w.cursorWarning(OfficeError(multi ? "请在同一段落内选择文字。" : "请分段粘贴长文本。"))
+            switch body["reason"] as? String {
+            case "range": w.cursorWarning(OfficeError("请在同一段落内选择文字。"))
+            case "object": w.cursorWarning(OfficeError("请在对象一侧编辑，暂不支持跨对象删除或分段。"))
+            default: w.cursorWarning(OfficeError("请分段粘贴长文本。"))
+            }
         default: break
         }
     }

@@ -387,26 +387,49 @@ extension WordDocument {
     struct CursorPage {
         struct Line {
             let paragraph: XMLElement
-            let range: NSRange
+            var range: NSRange
             let editable: Bool
+            var regions: [TextRegion] = []
+            var fieldDepth = 0
+            var hasText: Bool { editable || !regions.isEmpty }
+
+            func editRegion(_ range: NSRange, change: (XMLElement, NSRange) throws -> Void) throws {
+                let local = NSRange(location:range.location-self.range.location,length:range.length)
+                guard let region = regions.first(where: { $0.start <= local.location && $0.end >= NSMaxRange(local) }) else {
+                    throw OfficeError("请分开修改对象两侧的正文。")
+                }
+                try region.edit(paragraph, range:local, change:change)
+            }
+
+            static func isolated(_ p: XMLElement) -> CursorPage {
+                let text = NSAttributedString(string:WordReview.visible(p))
+                return CursorPage(text:NSMutableAttributedString(attributedString:text),
+                    lines:[Line(paragraph:p,range:NSRange(location:0,length:text.length),editable:true)])
+            }
         }
         let text: NSMutableAttributedString
         var lines: [Line]
 
         // Common typing only changes one paragraph. Avoid re-reading the
         // entire XML tree and resolving every font for each keystroke.
-        mutating func applyInline(_ replacement: String, range: NSRange) -> Bool {
+        mutating func applyInline(_ replacement: String, range: NSRange, tracking: Bool) -> Bool {
             guard !replacement.contains("\n"),
                   let i = lines.firstIndex(where: { NSMaxRange($0.range) >= range.location }),
                   NSMaxRange(range) <= NSMaxRange(lines[i].range) else { return false }
+            if !lines[i].regions.isEmpty {
+                let line = lines[i]
+                let updated = TextRegion.collect(line.paragraph, depth:line.fieldDepth, tracking:tracking)
+                let value = (text.string as NSString).substring(with:line.range) as NSString
+                let local = NSRange(location:range.location-line.range.location,length:range.length)
+                guard updated.map(\.text).joined(separator:"\u{fffc}").utf16.elementsEqual(
+                    value.replacingCharacters(in:local,with:replacement).utf16) else { return false }
+                lines[i].regions = updated
+            }
             text.replaceCharacters(in: range, with: replacement)
             let delta = replacement.utf16.count - range.length
             if delta != 0 {
                 for n in i..<lines.count {
-                    let line = lines[n]
-                    var r = line.range
-                    if n == i { r.length += delta } else { r.location += delta }
-                    lines[n] = Line(paragraph: line.paragraph, range: r, editable: line.editable)
+                    if n == i { lines[n].range.length += delta } else { lines[n].range.location += delta }
                 }
             }
             return true
@@ -417,9 +440,15 @@ extension WordDocument {
     var documentXML: String { document.xmlString }
 
     func format(_ format: Format, range: NSRange, in page: CursorPage) throws {
-        guard let line = page.lines.first(where: { $0.editable && $0.range.location <= range.location &&
+        guard let line = page.lines.first(where: { $0.hasText && $0.range.location <= range.location &&
             NSMaxRange($0.range) >= NSMaxRange(range) }), range.length > 0 else {
             throw OfficeError("请在一个普通段落内选中文字。")
+        }
+        if !line.regions.isEmpty {
+            try line.editRegion(range) { draft, local in
+                try self.format(format,range:local,in:CursorPage.Line.isolated(draft))
+            }
+            return
         }
         guard !review.tracking && !WordReview.hasMarkup(line.paragraph) else {
             throw OfficeError("修订模式或带标记的段落暂不支持更改格式。")
@@ -434,44 +463,38 @@ extension WordDocument {
         var lines: [CursorPage.Line] = []
         var fields = 0
         func walk(_ node: XMLElement, allowed: Bool) {
-            if node.tag == "fldChar" {
-                switch node.attributeValue("fldCharType") {
-                case "begin": fields += 1
-                case "end": fields = max(0, fields - 1)
-                default: break
-                }
-            }
+            if node.tag == "fldChar" { Self.fieldDepth(node, &fields) }
             if node.tag != "p" {
-                let supported = allowed && ["body", "tbl", "tr", "tc"].contains(node.tag)
+                let supported = allowed && (["body", "tbl", "tr", "tc", "sdtContent"].contains(node.tag) ||
+                    (node.tag == "sdt" && Self.plainContainer(node)))
                 for child in node.elements { walk(child, allowed: supported) }
                 return
             }
-            let insideField = fields > 0
+            let depth = fields
             func markers(_ n: XMLElement) {
                 if n.tag == "fldChar" { walk(n, allowed: false); return }
-                for c in n.elements { markers(c) }
+                for c in n.elements where c.tag != "p" { markers(c) }
             }
             markers(node)
-            func simpleRun(_ run: XMLElement) -> Bool {
-                run.tag == "r" && run.child("rPr")?.child("vanish") == nil &&
-                    run.child("rPr")?.child("webHidden") == nil &&
-                    run.elements.allSatisfy { ["rPr", "t"].contains($0.tag) || Self.inlineControl($0) }
-            }
-            let ordinary = allowed && !insideField && (!review.hasStructuralChange(node) || review.newParagraphRun(node) != nil) && node.elements.allSatisfy { run in
+            let safe = allowed && (!review.hasStructuralChange(node, includeRunChanges:review.tracking) ||
+                                   review.newParagraphRun(node) != nil)
+            let ordinary = safe && depth == 0 && !node.hasDescendant("rPrChange") && node.elements.allSatisfy { run in
                 if ["commentRangeStart","commentRangeEnd"].contains(run.tag) { return true }
                 if ["ins","del"].contains(run.tag) { return WordReview.simpleChange(run) }
                 if WordReview.isCommentMark(run) { return true }
                 if ["pPr", "proofErr", "bookmarkStart", "bookmarkEnd"].contains(run.tag) { return true }
                 if run.tag == "hyperlink" {
-                    return !review.tracking && !WordReview.hasMarkup(node) && run.elements.allSatisfy(simpleRun)
+                    return !review.tracking && !WordReview.hasMarkup(node) && run.elements.allSatisfy(Self.simpleRun)
                 }
-                return simpleRun(run)
+                return Self.simpleRun(run)
             }
             if !lines.isEmpty { text.append(NSAttributedString(string: "\n")) }
             let start = text.length
-            let value = WordReview.visible(node)
+            let regions = safe && !ordinary ? TextRegion.collect(node,depth:depth,tracking:review.tracking) : []
+            let value = regions.isEmpty ? WordReview.visible(node) : regions.map(\.text).joined(separator:"\u{fffc}")
             text.append(NSAttributedString(string: value))
-            lines.append(.init(paragraph: node, range: NSRange(location: start, length: text.length - start), editable: ordinary))
+            lines.append(.init(paragraph:node,range:NSRange(location:start,length:text.length-start),
+                               editable:ordinary,regions:regions,fieldDepth:depth))
         }
         walk(body, allowed: true)
         return CursorPage(text: text, lines: lines)
@@ -483,8 +506,15 @@ extension WordDocument {
         guard range.location >= 0, NSMaxRange(range) <= page.text.length,
               let first = lines.firstIndex(where: { NSMaxRange($0.range) >= range.location }),
               let last = lines.firstIndex(where: { NSMaxRange($0.range) >= NSMaxRange(range) }),
-              lines[first...last].allSatisfy(\.editable),
               !replacement.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10].contains($0.value) }) else { throw unsupported }
+        if first == last, !lines[first].regions.isEmpty {
+            guard !replacement.contains("\n") else { throw OfficeError("含对象的段落暂不支持拆分，请在同一处正文内输入。") }
+            try lines[first].editRegion(range) { draft, local in
+                try self.type(replacement,range:local,in:CursorPage.Line.isolated(draft))
+            }
+            return
+        }
+        guard lines[first...last].allSatisfy(\.editable) else { throw unsupported }
         let a = lines[first].paragraph, b = lines[last].paragraph
         let start = range.location - lines[first].range.location
         let end = NSMaxRange(range) - lines[last].range.location

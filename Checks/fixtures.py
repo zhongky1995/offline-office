@@ -142,11 +142,11 @@ word_main = f'''<w:document xmlns:w="{word}" xmlns:r="{rel}" xmlns:wp="{wp}" xml
 </w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>
 <w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:fill="D8F0E5"/></w:tcPr><w:p><w:r><w:t>Table cell</w:t></w:r></w:p></w:tc>
 <w:tc><w:p><w:r><w:t>Layout check</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
-<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="914400"/><wp:docPr id="1" name="Sample image"/>
+<w:p><w:r><w:t>图片前</w:t><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="914400" cy="914400"/><wp:docPr id="1" name="Sample image"/>
 <a:graphic><a:graphicData uri="{picture}"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="Sample.png"/><pic:cNvPicPr/></pic:nvPicPr>
 <pic:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
 <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
-</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>
+</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing><w:t>图片后</w:t></w:r></w:p>
 <w:p><w:r><w:br w:type="page"/></w:r></w:p>
 <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Second page text</w:t></w:r></w:p>
 <w:sectPr><w:footerReference w:type="default" r:id="rId4"/><w:headerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/>

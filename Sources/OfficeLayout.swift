@@ -147,11 +147,12 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
             if !wordPages.isEmpty { addOutline() }
             context?.closePDF()
             context = nil
-            guard let pdf = PDFDocument(data: output as Data), pdf.pageCount == count else {
+            let exported = PDFTextMap.repair(output as Data, pages: wordPages)
+            guard let pdf = PDFDocument(data: exported), pdf.pageCount == count else {
                 finish(.failure(failure))
                 return
             }
-            finish(.success(output as Data))
+            finish(.success(exported))
             return
         }
         resetTimer()
