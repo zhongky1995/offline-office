@@ -53,13 +53,13 @@ final class WordDocument {
             var positions: [(run: XMLElement, range: NSRange)] = []
             var offset = 0
             for node in nodes {
-                let length = (node.stringValue ?? "").utf16.count
+                let length = WordDocument.inlineText(node).utf16.count
                 defer { offset += length }
                 guard let run = node.parent as? XMLElement else { continue }
                 let overlap = NSIntersectionRange(range, NSRange(location: offset, length: length))
                 guard overlap.length > 0 else { continue }
-                let before = run.namedChildren("t").prefix(while: { $0 !== node })
-                    .reduce(0) { $0 + ($1.stringValue ?? "").utf16.count }
+                let before = run.elements.prefix(while: { $0 !== node })
+                    .reduce(0) { $0 + WordDocument.inlineText($1).utf16.count }
                 let local = NSRange(location: before + overlap.location - offset, length: overlap.length)
                 if let last = positions.last, last.run === run {
                     positions[positions.count - 1].range = NSUnionRange(last.range, local)
@@ -155,11 +155,49 @@ final class WordDocument {
         }
     }
 
+    // One UTF-16 position per inline control. LF is reserved for paragraph
+    // boundaries, so a soft break must remain distinct during cursor edits.
+    static func inlineControl(_ node: XMLElement) -> Bool {
+        node.tag == "tab" || (node.tag == "br" && node.attributeValue("clear") == nil &&
+            (node.attributeValue("type") ?? "textWrapping") == "textWrapping")
+    }
+
+    static func inlineText(_ node: XMLElement) -> String {
+        if node.tag == "t" { return node.stringValue ?? "" }
+        guard inlineControl(node) else { return "" }
+        return node.tag == "tab" ? "\t" : "\u{2028}"
+    }
+
     static func contents(of run: XMLElement) -> String {
-        run.namedChildren("t").compactMap(\.stringValue).joined()
+        run.elements.map(inlineText).joined()
+    }
+
+    private static func bodyRuns(_ paragraph: XMLElement) -> [XMLElement] {
+        paragraph.elements.flatMap { node in
+            node.tag == "hyperlink" ? node.namedChildren("r") : (node.tag == "r" ? [node] : [])
+        }
     }
 
     static func setContents(_ text: String, in run: XMLElement) {
+        if text.contains("\t") || text.contains("\u{2028}") || run.elements.contains(where: inlineControl) {
+            for child in run.elements where child.tag == "t" || inlineControl(child) { child.detach() }
+            var buffer = ""
+            func flush() {
+                guard !buffer.isEmpty else { return }
+                let node = run.newChild("t")
+                node.setText(buffer)
+                run.addChild(node)
+                buffer = ""
+            }
+            for scalar in text.unicodeScalars {
+                if scalar == "\t" || scalar == "\u{2028}" {
+                    flush()
+                    run.addChild(run.newChild(scalar == "\t" ? "tab" : "br"))
+                } else { buffer.unicodeScalars.append(scalar) }
+            }
+            flush()
+            if !text.isEmpty { return }
+        }
         let nodes = run.namedChildren("t")
         let first = nodes.first ?? run.newChild("t")
         if first.parent == nil { run.addChild(first) }
@@ -386,7 +424,7 @@ extension WordDocument {
         guard !review.tracking && !WordReview.hasMarkup(line.paragraph) else {
             throw OfficeError("修订模式或带标记的段落暂不支持更改格式。")
         }
-        let nodes = line.paragraph.namedChildren("r").flatMap { $0.namedChildren("t") }
+        let nodes = Self.bodyRuns(line.paragraph).flatMap { $0.elements.filter { $0.tag == "t" || Self.inlineControl($0) } }
         let local = NSRange(location: range.location - line.range.location, length: range.length)
         try apply(format, to: Match(nodes: nodes, range: local, context: ""))
     }
@@ -414,14 +452,20 @@ extension WordDocument {
                 for c in n.elements { markers(c) }
             }
             markers(node)
+            func simpleRun(_ run: XMLElement) -> Bool {
+                run.tag == "r" && run.child("rPr")?.child("vanish") == nil &&
+                    run.child("rPr")?.child("webHidden") == nil &&
+                    run.elements.allSatisfy { ["rPr", "t"].contains($0.tag) || Self.inlineControl($0) }
+            }
             let ordinary = allowed && !insideField && (!review.hasStructuralChange(node) || review.newParagraphRun(node) != nil) && node.elements.allSatisfy { run in
                 if ["commentRangeStart","commentRangeEnd"].contains(run.tag) { return true }
                 if ["ins","del"].contains(run.tag) { return WordReview.simpleChange(run) }
                 if WordReview.isCommentMark(run) { return true }
                 if ["pPr", "proofErr", "bookmarkStart", "bookmarkEnd"].contains(run.tag) { return true }
-                return run.tag == "r" && run.child("rPr")?.child("vanish") == nil &&
-                    run.child("rPr")?.child("webHidden") == nil &&
-                    run.elements.allSatisfy { ["rPr", "t"].contains($0.tag) }
+                if run.tag == "hyperlink" {
+                    return !review.tracking && !WordReview.hasMarkup(node) && run.elements.allSatisfy(simpleRun)
+                }
+                return simpleRun(run)
             }
             if !lines.isEmpty { text.append(NSAttributedString(string: "\n")) }
             let start = text.length
@@ -471,8 +515,8 @@ extension WordDocument {
             return
         }
         let pieces = replacement.components(separatedBy: "\n")
-        let runs = a.namedChildren("r")
-        let tail = b.namedChildren("r")
+        let runs = Self.bodyRuns(a)
+        let tail = first == last ? runs : Self.bodyRuns(b)
         func locate(_ pos: Int, _ list: [XMLElement], preferNext: Bool) -> (Int, Int) {
             var remaining = pos
             for (i, run) in list.enumerated() {
@@ -494,6 +538,9 @@ extension WordDocument {
         let suffix = tail.isEmpty ? "" : (Self.contents(of: tail[j]) as NSString).substring(from: right)
         if first == last, pieces.count == 1 {
             if runs.isEmpty { a.addChild(run(replacement, like: nil)); return }
+            guard runs[i...j].allSatisfy({ $0.parent === runs[i].parent }) else {
+                throw OfficeError("请分开修改链接文字和普通正文。")
+            }
             Self.setContents(prefix + replacement + (i == j ? suffix : ""), in: runs[i])
             if j > i {
                 for k in (i + 1)..<j { Self.setContents("", in: runs[k]) }

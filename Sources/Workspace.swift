@@ -92,7 +92,9 @@ final class Workspace: ObservableObject {
 
     func toggleInspector() {
         guard canToggleInspector else { return }
-        if case .workbook = editor, showFind {
+        if case .word = editor {
+            toggleWordReview()
+        } else if case .workbook = editor, showFind {
             panels.results.toggle()
         } else {
             panels.inspector.toggle()
@@ -154,26 +156,43 @@ final class Workspace: ObservableObject {
     @Published private(set) var formulaIssues: [FormulaIssue] = []
     weak var pdfView: DocumentPDFView?
     @Published var reviewFilter = ""
-    @Published private(set) var reviewView: ReviewView = .markup
+    @Published private(set) var reviewView: ReviewView = .final
     @Published private(set) var reviewItems: [ReviewItem] = []
     @Published private(set) var reviewAuthor = UserDefaults.standard.string(forKey:"coffice.reviewAuthor") ?? "审阅人"
     var trackingWord: Bool { word?.review.tracking == true }
     var canReview: Bool { wordCanvas != nil && word != nil }
+    var hasWordChanges: Bool { reviewItems.contains { $0.commentID == nil } }
     var hasComplexChanges: Bool { word?.review.hasComplex == true }
 
     private func syncReview(_ doc: WordDocument) {
         doc.review.author = reviewAuthor
         reviewItems = doc.review.items
+        if (reviewView == .original && !hasWordChanges) ||
+            (reviewItems.isEmpty && !trackingWord && reviewView != .final) {
+            reviewView = .final
+        }
         if !reviewItems.contains(where: { $0.author == reviewFilter }) { reviewFilter = "" }
+    }
+
+    // Visibility is per window. Only trackWord changes the DOCX recording flag.
+    func toggleWordReview() {
+        guard canReview else { return }
+        showReview.toggle()
+        selectReviewView(showReview && (trackingWord || !reviewItems.isEmpty) ? .markup : .final)
     }
 
     func selectReviewView(_ mode: ReviewView) {
         guard let doc = word, reviewView != mode else { return }
+        if mode == .original && !hasWordChanges { return }
+        if mode == .markup && reviewItems.isEmpty && !trackingWord { return }
         invalidateWordPDF()
         reviewView = mode
         wordCanvas?.redraw(doc)
-        message = mode == .original ? "原文视图仅供阅读，切换到红线或最终视图即可编辑" :
-            (mode == .final ? "已隐藏修订标记，原有记录仍保留" : "红色删除线表示删除，蓝色下划线表示新增")
+        switch mode {
+        case .original: message = "修订前的内容仅供对照，切回「正文」可编辑"
+        case .final: message = trackingWord ? "已隐藏标记，仍在记录修订" : "可直接编辑正文，已有修订和批注仍保留"
+        case .markup: message = trackingWord ? "正在记录修订" : "仅显示已有标记，新输入不会记录为修订"
+        }
     }
 
     func configureReviewer(_ name: String) {
@@ -196,7 +215,7 @@ final class Workspace: ObservableObject {
         if prompt.runModal() == .alertFirstButtonReturn { configureReviewer(field.stringValue) }
     }
 
-    private func changeReview(_ title: String, _ work: (WordDocument) throws -> Void) {
+    private func changeReview(_ title: String, display: ReviewView? = nil, _ work: (WordDocument) throws -> Void) {
         guard let doc = word, canReview else { return }
         let before = capture()
         do {
@@ -205,9 +224,10 @@ final class Workspace: ObservableObject {
             copy.review.inheritSession(doc.review)
             try work(copy)
             word = copy
+            if let display { reviewView = display }
             syncReview(copy)
             invalidateWordPDF()
-            showReview = true
+            if display != .final { showReview = true }
             markChanged(title + "，按 ⌘S 保存",before:before)
             wordCanvas?.redraw(copy)
         } catch { cursorWarning(error) }
@@ -215,8 +235,8 @@ final class Workspace: ObservableObject {
 
     func trackWord(_ enabled: Bool) {
         guard enabled != trackingWord else { return }
-        if enabled && reviewView == .original { reviewView = .markup }
-        changeReview(enabled ? "已开启修订" : "已停止记录新修订，原修订仍保留") {
+        changeReview(enabled ? "已开启修订" : "已停止记录新修订，原修订仍保留",
+                     display: enabled ? .markup : .final) {
             try $0.review.setTracking(enabled)
         }
     }
@@ -454,6 +474,11 @@ final class Workspace: ObservableObject {
 
     func cursorWarning(_ error: Error) { message = error.localizedDescription; NSSound.beep() }
 
+    func wordReadOnlyHint() {
+        message = reviewView == .original ? "修订前仅供对照，请切回「正文」编辑。" :
+            "这段内容含特殊排版或标记，暂时只读。可点击其他正文段落编辑。"
+    }
+
     func wordVisiblePage(_ page: Int) { if pdfPage != page { pdfPage = page } }
     func wordSelected(_ value: Bool) { if hasPDFSelection != value { hasPDFSelection = value } }
     func wordPagesChanged(_ count: Int) {
@@ -505,7 +530,7 @@ final class Workspace: ObservableObject {
             text.utf16.count <= 2 && !text.contains("\n")
         caret = range.location
         let before = group ? nil : capture()
-        guard reviewView != .original else { throw OfficeError("原文视图仅供阅读。") }
+        guard reviewView != .original else { throw OfficeError("修订前的内容仅供对照，请切回「正文」编辑。") }
         try doc.type(text, range: range, in: page)
         if trackingWord || !reviewItems.isEmpty {
             doc.review.refresh()
@@ -681,7 +706,8 @@ final class Workspace: ObservableObject {
                 if target.pathExtension.lowercased() == "docx", let document = try? WordDocument(target) {
                     word = document
                     syncReview(document)
-                    showReview = trackingWord || !reviewItems.isEmpty
+                    if trackingWord { message = "此文档已开启修订，可关闭「记录修订」后直接编辑" }
+                    else if !reviewItems.isEmpty { message = "已隐藏修订和批注，点「审阅」可查看" }
                     wordCanvas = WordCanvas(document, workspace: self)
                 } else {
                     message = legacyFormat == .word ? "旧版 Word · 只读，可转换为 DOCX 副本" : "此文档受保护或包含特殊结构，仅供阅读"
@@ -730,7 +756,7 @@ final class Workspace: ObservableObject {
         exportWhenReady = false
         word = nil
         reviewFilter = ""
-        reviewView = .markup
+        reviewView = .final
         reviewItems = []
         wordPreviewData = nil
         panels = Panels()
@@ -1513,7 +1539,8 @@ final class Workspace: ObservableObject {
 
     private enum PreviewFormat { case word, slides }
 
-    private func startPreview(_ format: PreviewFormat, snapshot: OfficePackage.Snapshot? = nil) {
+    private func startPreview(_ format: PreviewFormat, snapshot: OfficePackage.Snapshot? = nil,
+                              exportMode: ReviewView? = nil) {
         guard let url else { return }
         let paths: [String]
         if case .presentation(let presentation) = editor {
@@ -1544,6 +1571,10 @@ final class Workspace: ObservableObject {
                       format != .slides || document.pageCount == paths.count else {
                     throw OfficeError("无法读取完整的版面预览。")
                 }
+                if let exportMode {
+                    self.writeWordPDF(data, mode: exportMode)
+                    return
+                }
                 self.previewPaths = paths
                 self.preview = document
                 if format == .word {
@@ -1564,7 +1595,7 @@ final class Workspace: ObservableObject {
                 }
             }
         }
-        let mode = reviewView
+        let mode = exportMode ?? reviewView
         let item = DispatchWorkItem { [weak self] in
             let result = Result { try OfficeLayout.Input(url, snapshot: snapshot, review:mode) }
             DispatchQueue.main.async {
@@ -1858,20 +1889,29 @@ final class Workspace: ObservableObject {
         return result
     }
 
-    var canExportWordPDF: Bool { (wordPreviewData != nil || wordCanvas != nil) && !isDirty }
+    var canExportWordPDF: Bool { (wordPreviewData != nil || wordCanvas != nil) && !isDirty && !previewBusy }
 
     func exportWordPDF(_ mode: ReviewView? = nil) {
-        if let mode, mode != reviewView { selectReviewView(mode) }
-        if canExportWordPDF && wordCanvas != nil && wordPreviewData == nil {
-            exportWhenReady = true
-            if !previewBusy { startPreview(.word, snapshot: word?.previewSnapshot) }
+        guard canExportWordPDF else { return }
+        if let mode, mode != reviewView, let word, wordCanvas != nil {
+            exportWhenReady = false
+            startPreview(.word, snapshot: word.previewSnapshot, exportMode: mode)
             return
         }
-        guard canExportWordPDF, let data = wordPreviewData, let url else { return }
+        if wordCanvas != nil && wordPreviewData == nil {
+            exportWhenReady = true
+            startPreview(.word, snapshot: word?.previewSnapshot)
+            return
+        }
+        if let data = wordPreviewData { writeWordPDF(data, mode: reviewView) }
+    }
+
+    private func writeWordPDF(_ data: Data, mode: ReviewView) {
+        guard !isDirty, let url else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.directoryURL = url.deletingLastPathComponent()
-        let suffix = reviewItems.isEmpty ? "" : "-" + reviewView.rawValue
+        let suffix = reviewItems.isEmpty ? "" : "-" + mode.rawValue
         panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + suffix + ".pdf"
         panel.prompt = "导出"
         guard panel.runModal() == .OK, let destination = panel.url else { return }

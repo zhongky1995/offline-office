@@ -100,7 +100,7 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             if line.editable { return source.substring(with: line.range) }
             return NSNull()
         }
-        let review = workspace?.reviewView ?? .markup
+        let review = workspace?.reviewView ?? .final
         var result: [String: Any] = ["mode": review.mode, "comments": doc.review.marks, "epoch": epoch, "force": serial == nil, "path": doc.mainPart,
                                      "xml": doc.documentXML, "lines": lines]
         if let serial { result["serial"] = serial }
@@ -117,7 +117,9 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         epoch += 1
         selected = nil
         workspace?.wordSelected(false)
-        if loaded && count > 0 { run("await wordPage.display(data)", ["data": payload(caret: caret)]) }
+        // A view switch while page one is rendering invalidates its epoch.
+        // Queue the replacement even before the first page count arrives.
+        if loaded { run("await wordPage.display(data)", ["data": payload(caret: caret)]) }
     }
 
     func format(_ format: WordDocument.Format) throws -> Int {
@@ -191,7 +193,7 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         case "edit":
             guard let insert = body["insert"] as? String else { return }
             do {
-                guard w.reviewView != .original else { throw OfficeError("原文视图仅供阅读。") }
+                guard w.reviewView != .original else { throw OfficeError("修订前的内容仅供对照，请切回「正文」编辑。") }
                 let target = try range(body, edit: true)
                 try w.typeWord(insert, range: target, page: map)
                 if !map.applyInline(insert, range: target) { map = doc.cursorPage() }
@@ -205,6 +207,7 @@ final class WordCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             }
         case "undo": w.undo()
         case "redo": w.undo(true)
+        case "readonly": w.wordReadOnlyHint()
         case "warn":
             let multi = body["reason"] as? String == "range"
             w.cursorWarning(OfficeError(multi ? "请在同一段落内选择文字。" : "请分段粘贴长文本。"))

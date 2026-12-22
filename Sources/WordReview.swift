@@ -1,7 +1,7 @@
 import Foundation
 
 enum ReviewView: String, CaseIterable {
-    case original = "原文", markup = "红线", final = "最终"
+    case final = "正文", markup = "红线", original = "修订前"
     var mode: String {
         switch self { case .original: return "original"; case .markup: return "markup"; case .final: return "final" }
     }
@@ -142,8 +142,9 @@ final class WordReview {
     static func simpleChange(_ node: XMLElement) -> Bool {
         let leaf = node.tag == "del" ? "delText" : "t"
         return !node.elements.isEmpty && node.elements.allSatisfy { run in
-            run.tag == "r" && run.child(leaf) != nil && !run.hasDescendant("rPrChange") &&
-            run.elements.allSatisfy { ["rPr",leaf].contains($0.tag) }
+            run.tag == "r" && !run.hasDescendant("rPrChange") &&
+            run.elements.contains { $0.tag == leaf || WordDocument.inlineControl($0) } &&
+            run.elements.allSatisfy { ["rPr",leaf].contains($0.tag) || WordDocument.inlineControl($0) }
         }
     }
     func newParagraphRun(_ p: XMLElement) -> XMLElement? {
@@ -168,14 +169,14 @@ final class WordReview {
     static func visible(_ p: XMLElement) -> String {
         p.elements.map { child in
             if child.tag == "r" { return WordDocument.contents(of: child) }
-            if child.tag == "ins" { return child.namedChildren("r").map(WordDocument.contents).joined() }
+            if child.tag == "ins" || child.tag == "hyperlink" { return child.namedChildren("r").map(WordDocument.contents).joined() }
             return ""
         }.joined()
     }
     private static func plain(_ node: XMLElement) -> String {
         if node.tag == "t" || node.tag == "delText" { return node.stringValue ?? "" }
         if node.tag == "tab" { return "\t" }
-        if node.tag == "br" { return "\n" }
+        if node.tag == "br" { return "\u{2028}" }
         return node.elements.map(plain).joined()
     }
     private static func location(_ element: XMLElement, _ text: String, _ paragraph: Int?) -> ReviewItem {

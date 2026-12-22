@@ -17,7 +17,7 @@ final class OfficeLayout: NSObject, WKNavigationDelegate {
         }
 
         init(_ url: URL, snapshot: OfficePackage.Snapshot? = nil,
-             editing: Bool = false, review: ReviewView = .markup, resources: URL = Bundle.main.resourceURL!.appendingPathComponent("Layout")) throws {
+             editing: Bool = false, review: ReviewView = .final, resources: URL = Bundle.main.resourceURL!.appendingPathComponent("Layout")) throws {
             reviewMode = review.mode
             let ext = url.pathExtension.lowercased()
             isWord = ["docx", "doc", "dot"].contains(ext)

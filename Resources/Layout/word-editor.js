@@ -23,6 +23,17 @@ function markParagraphs(zip, live) {
     zip.file(live.path, new XMLSerializer().serializeToString(xml));
 }
 
+// docx-preview positions a tab by replacing its em space with a nonbreaking
+// space after layout. Only that span stands for a tab, never actual spaces.
+function paragraphText(p) {
+    if (!p.querySelector(".docx-tab-stop")) return p.textContent;
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+    let text = "";
+    for (let n; (n = walker.nextNode()); )
+        text += n.parentElement.classList.contains("docx-tab-stop") && /^[\u2003\xa0]$/.test(n.data) ? "\t" : n.data;
+    return text;
+}
+
 function bindParagraphs(surface, live) {
     for (const mark of surface.querySelectorAll("article span[id]")) {
         if (!mark.id.startsWith(token)) continue;
@@ -30,7 +41,19 @@ function bindParagraphs(surface, live) {
         mark.remove();
         if (!p) continue;
         p.dataset.review = String(i);
-        if (live.mode === "original" || p.textContent !== live.lines[i]) continue;
+        if (live.mode === "original" || live.lines[i] == null) continue;
+        // Keep soft breaks in textContent so Range and the XML model agree.
+        const breaks = [...p.querySelectorAll("br")];
+        const separators = breaks.map(br => {
+            const text = document.createTextNode("\u2028");
+            br.replaceWith(text);
+            return text;
+        });
+        if (paragraphText(p) !== live.lines[i]) {
+            separators.forEach((text,k) => text.replaceWith(breaks[k]));
+            continue;
+        }
+        for (const tab of p.querySelectorAll(".docx-tab-stop")) tab.contentEditable = "false";
         p.dataset.ld = String(i);
         p.contentEditable = "true";
         p.spellcheck = false;
@@ -55,7 +78,10 @@ async function startEditing(initial) {
     let epoch = initial.epoch, lines = [], composing = false, hint = null, timer, serial = 0;
     let pending = null, running = false, currentPage = 0, findKey = "", hit = -1;
     let dragging = false;
-    document.addEventListener("mousedown", () => { dragging = true; });
+    document.addEventListener("mousedown", e => {
+        dragging = true;
+        if (e.target.closest("article p:not([data-ld])")) send("readonly");
+    });
     document.addEventListener("mouseup", () => { dragging = false; });
     addEventListener("blur", () => { dragging = false; });
     const fragments = i => [...surface.querySelectorAll('p[data-ld="'+i+'"]')];
@@ -85,7 +111,12 @@ async function startEditing(initial) {
     function point(p, n) {
         const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
         for (let node; (node = walker.nextNode()); ) {
-            if (n <= node.length) return [node,n];
+            if (n <= node.length) {
+                const tab = node.parentElement;
+                if (tab.classList.contains("docx-tab-stop"))
+                    return [tab.parentNode, Array.prototype.indexOf.call(tab.parentNode.childNodes,tab) + (n ? 1 : 0)];
+                return [node,n];
+            }
             n -= node.length;
         }
         return [p, p.childNodes.length];
@@ -156,7 +187,7 @@ async function startEditing(initial) {
     function commit(p) {
         if (!p || !surface.contains(p) || composing) return;
         const i = +p.dataset.ld, old = lines[i];
-        const raw = fragments(i).map(q=>q.textContent).join("");
+        const raw = fragments(i).map(paragraphText).join("");
         if (raw === old) return;
         // Respect the actual selection when adjacent runs contain repeated text.
         let start = 0, tail = 0;

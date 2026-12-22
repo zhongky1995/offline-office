@@ -190,7 +190,7 @@ function omittedParagraph(p, mode) {
 }
 
 async function wordPages(bytes, live = null, surface = root, styles = document.createElement("div")) {
-    const mode = live?.mode || (typeof reviewMode === "string" ? reviewMode : "markup");
+    const mode = live?.mode || (typeof reviewMode === "string" ? reviewMode : "final");
     JSZip.loadAsync = async input => {
         // Reuse image, font and style parts during repagination. Only the
         // main XML changes; the archive in this world never goes to disk.

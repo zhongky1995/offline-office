@@ -49,3 +49,6 @@ fixture('edits',plain)
 fixture('next',plain.replace('30','60'),'<w:p><w:r><w:t>新增交付条款。</w:t></w:r></w:p>')
 fixture('protected',plain,settings='<w:documentProtection w:enforcement="1" w:edit="readOnly"/>')
 fixture('tracked','''<w:del w:id="42" w:author="甲方" w:date="2026-12-01T08:00:00Z"><w:r><w:delText>30</w:delText></w:r></w:del><w:ins w:id="43" w:author="甲方" w:date="2026-12-01T08:00:00Z"><w:r><w:t>60</w:t></w:r></w:ins>''',settings='<w:trackRevisions/>')
+fixture('aligned', '<w:r><w:rPr><w:b/></w:rPr><w:t>金额</w:t><w:tab/></w:r><w:r><w:tab/><w:t>30</w:t><w:br/><w:t>备注</w:t></w:r>',
+        '<w:p><w:r><w:t>详见</w:t></w:r><w:hyperlink w:anchor="ref"><w:r><w:t>附件</w:t></w:r></w:hyperlink><w:r><w:t>说明</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>页末</w:t><w:br w:type="page"/></w:r></w:p>')

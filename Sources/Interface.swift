@@ -167,17 +167,20 @@ struct WorkspaceView: View {
                 if workspace.canReplaceWord {
                     Button { workspace.replaceWordText() } label: { Label("替换…", systemImage: "text.cursor") }
                         .disabled(workspace.reviewView == .original)
-                    Button { workspace.showReview.toggle() } label: {
+                    Button { workspace.toggleWordReview() } label: {
                         Label(workspace.reviewItems.isEmpty ? "审阅" : "审阅 \(workspace.reviewItems.count)",systemImage:"sidebar.right")
                     }
+                }
+                if workspace.canReplaceWord && workspace.hasWordChanges {
                     Menu("导出 PDF") {
+                        Button("正文 PDF…") { workspace.exportWordPDF(.final) }
                         Button("红线版 PDF…") { workspace.exportWordPDF(.markup) }
-                        Button("最终版 PDF…") { workspace.exportWordPDF(.final) }
                     }.fixedSize().disabled(!workspace.canExportWordPDF)
-                        .help(workspace.isDirty ? "请先按 ⌘S 保存，再导出 PDF" : "导出带红线或不带标记的 PDF")
+                        .help(workspace.isDirty ? "请先按 ⌘S 保存，再导出 PDF" : "选择导出版本，页面显示不会改变")
                 } else {
-                    Button { workspace.exportWordPDF() } label: { Label("导出 PDF…", systemImage: "square.and.arrow.up") }
+                    Button { workspace.exportWordPDF(.final) } label: { Label("导出 PDF…", systemImage: "square.and.arrow.up") }
                         .disabled(!workspace.canExportWordPDF)
+                        .help(workspace.isDirty ? "请先按 ⌘S 保存，再导出 PDF" : "导出正文 PDF")
                 }
             case .workbook:
                 if workspace.showingGrid, let sheet = workspace.sheet {
@@ -253,16 +256,25 @@ struct WorkspaceView: View {
             }
             .disabled(!workspace.canModifyWordSelection || workspace.trackingWord || workspace.reviewView == .original)
             Divider().frame(height:18)
-            Toggle("修订",isOn:Binding(get:{workspace.trackingWord},set:{workspace.trackWord($0)}))
-                .toggleStyle(.switch).controlSize(.small)
-                .help("记录正文的插入和删除，停止修订会保留已有记录")
-            Button { workspace.askReviewNote() } label: { Label("批注",systemImage:"text.bubble") }
+            Button { workspace.askReviewNote() } label: { Label("批注", systemImage: "text.bubble") }
                 .disabled(!workspace.hasPDFSelection || workspace.reviewView == .original)
             if workspace.previewBusy { ProgressView().controlSize(.small) }
             Spacer()
-            Picker("修订显示",selection:Binding(get:{ workspace.reviewView },set:{workspace.selectReviewView($0)})) {
-                ForEach(ReviewView.allCases,id:\.self) { mode in Text(mode.rawValue).tag(mode) }
-            }.labelsHidden().pickerStyle(.segmented).frame(width:190)
+            if workspace.showReview || workspace.trackingWord {
+                Toggle("记录修订", isOn: Binding(get: { workspace.trackingWord }, set: workspace.trackWord))
+                    .toggleStyle(.switch).controlSize(.small)
+                    .help("开启后记录正文增删。关闭后直接编辑，保留已有修订。")
+            }
+            if workspace.showReview && (!workspace.reviewItems.isEmpty || workspace.trackingWord) {
+                Picker("显示内容", selection: Binding(get: { workspace.reviewView }, set: workspace.selectReviewView)) {
+                    Text("正文").tag(ReviewView.final)
+                    Text("红线").tag(ReviewView.markup)
+                    if workspace.hasWordChanges { Text("修订前（只读）").tag(ReviewView.original) }
+                }.labelsHidden().pickerStyle(.segmented).frame(width: workspace.hasWordChanges ? 247 : 126)
+            } else if !workspace.trackingWord {
+                Label("普通编辑", systemImage: "pencil").font(.callout).foregroundStyle(.secondary)
+                    .help("直接修改正文。需要记录增删时，请点「审阅」并开启「记录修订」。")
+            }
         }
         .buttonStyle(.bordered)
         .padding(.horizontal, 17)
@@ -454,7 +466,9 @@ struct WorkspaceView: View {
             versionBadge
                 .help([workspace.message, workspace.calculationMessage].filter { !$0.isEmpty }.joined(separator: " · "))
             Divider().frame(height: 13)
-            if let painter = workspace.formatPainter, !workspace.narrowWindow {
+            if workspace.trackingWord && !workspace.panels.toolbar {
+                Label("记录修订中", systemImage: "pencil").foregroundStyle(accent).fixedSize()
+            } else if let painter = workspace.formatPainter, !workspace.narrowWindow {
                 Text("\(painter.pattern.label) · 点击或拖选目标，Esc 退出")
                     .foregroundStyle(accent).lineLimit(1).truncationMode(.middle)
             } else if !workspace.narrowWindow && !workspace.message.isEmpty {
@@ -1203,12 +1217,12 @@ private struct ReviewSidebar: View {
     var body: some View {
         VStack(alignment:.leading,spacing:10) {
             HStack {
-                Text("合同审阅").font(.title3.bold())
+                Text("文档审阅").font(.title3.bold())
                 Text("\(visible.count)").monospacedDigit().foregroundStyle(.secondary)
                 Spacer()
                 Button("对比文档…") { workspace.compareWord() }
                     .help("选择修改后的 DOCX，另存一份红线对比文档")
-                Button { workspace.showReview = false } label: { Image(systemName:"xmark") }
+                Button { workspace.toggleWordReview() } label: { Image(systemName:"xmark") }
                     .buttonStyle(.plain).accessibilityLabel("关闭审阅面板")
             }
             HStack {
@@ -1222,9 +1236,9 @@ private struct ReviewSidebar: View {
                 }.labelsHidden().frame(maxWidth:146)
             }
             if workspace.reviewView == .original {
-                Text("原文视图仅供阅读").font(.caption).foregroundStyle(.secondary)
+                Text("这里显示修订前的内容。切回「正文」可编辑。").font(.caption).foregroundStyle(.secondary)
             } else if !workspace.trackingWord {
-                Text("修订已关闭，直接编辑不会留痕。").font(.caption).foregroundStyle(.secondary)
+                Text("直接编辑正文，不记录新修订。").font(.caption).foregroundStyle(.secondary)
             }
             if workspace.hasComplexChanges {
                 Text("存在复杂修订。部分版式或移动记录仅供参考，请用 Word 核对。")
@@ -1235,7 +1249,7 @@ private struct ReviewSidebar: View {
                 VStack(spacing:12) {
                     Image(systemName:"text.badge.checkmark").font(.system(size:28)).foregroundStyle(accent)
                     Text("暂无修订或批注").font(.headline)
-                    Text("开启「修订」后，正文增删会留下记录。选中同一段内的文字可添加批注。")
+                    Text("开启「记录修订」后，正文增删会留下记录。选中同一段内的文字可添加批注。")
                         .foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal:false,vertical:true)
                 }.padding(12).frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
