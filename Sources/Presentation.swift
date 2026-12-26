@@ -151,6 +151,46 @@ final class Presentation {
         return try package.data(relation.path)
     }
 
+    // Freeze only immutable identifiers and pending image bytes. The background
+    // reader shares the thread-safe data cache, never the live XML documents.
+    func prepareSlideAssets(at index: Int, inspector: Bool, queue: OperationQueue,
+                            completion: @escaping ([Int: CGImage]) -> Void) {
+        queue.cancelAllOperations()
+        let path = paths[index]
+        let refs = inspector ? loaded[path]?.pictures.prefix(30).map { $0.reference.stringValue } ?? [] : []
+        let neighbors = [index+1, index-1].compactMap { paths.indices.contains($0) ? paths[$0] : nil }
+        let snapshot = package.snapshot(updating: [:])
+        let reader = OfficePackage(base: package, parts: snapshot.parts, removed: snapshot.removed)
+        let pending = pendingImages, media = newMedia
+        let work = BlockOperation()
+        work.addExecutionBlock { [weak work] in
+            guard let work else { return }
+            for part in neighbors where !work.isCancelled {
+                _ = try? reader.data(part)
+            }
+            guard !work.isCancelled, !refs.isEmpty else { return }
+            let relations = try? reader.relationships(for: path)
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 144,
+                kCGImageSourceShouldCacheImmediately: true]
+            var images: [Int: CGImage] = [:]
+            for (i, id) in refs.enumerated() {
+                guard !work.isCancelled else { return }
+                let bytes: Data?
+                if let draft = pending[path + "#" + String(i)] {
+                    bytes = media[draft.mediaPath]
+                } else if let id, let relation = relations?[id], relation.type.hasSuffix("/image") {
+                    bytes = try? reader.data(relation.path)
+                } else { continue }
+                if let bytes, let source = CGImageSourceCreateWithData(bytes as CFData, nil) {
+                    images[i] = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                }
+            }
+            if !work.isCancelled { completion(images) }
+        }
+        queue.addOperation(work)
+    }
+
     func replaceImage(slide index: Int, picture: Int, with image: SlideImage) throws {
         guard !package.signed else { throw OfficeError("该演示文稿带有数字签名。") }
         let path = paths[index]

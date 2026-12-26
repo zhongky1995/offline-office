@@ -7,32 +7,32 @@
 <p align="center">在 Mac 上离线处理 Word、Excel、PowerPoint 和 PDF。改完按 <kbd>⌘</kbd> <kbd>S</kbd>，保存当前可编辑文件。</p>
 
 <p align="center">
-  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.11/coffice-0.6.11-macOS-universal.dmg"><strong>下载 coffice 0.6.11 通用版 DMG（6.3 MB）</strong></a>
-  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.11">发布说明与校验值</a>
+  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.12/coffice-0.6.12-macOS-universal.dmg"><strong>下载 coffice 0.6.12 通用版 DMG（5.4 MB）</strong></a>
+  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.12">发布说明与校验值</a>
   · <a href="https://github.com/zhongky1995/offline-office/issues">反馈问题</a>
 </p>
 
 <p align="center">macOS 13+ · Apple 芯片和 Intel · 无需账号 · 无需安装 LibreOffice</p>
 
-**0.6.11 新增 Excel 和 PowerPoint 的 PDF 导出。** 筛选后的报价表可以单独导出，演示文稿可以按调整后的页序导出。新版还改进了表格分页、幻灯片缩放，以及导出 PDF 后中文复制和搜索的准确性。
+**0.6.12 新增 PPTX 缩略图总览和方向键翻页。** 翻页按钮已放大并移到窗口底部中央。想直接找一张图表，按 **⌘2** 查看全部缩略图，单击目标页即可打开。含图演示文稿的打开和翻页速度也有提升。
 
-[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [导出 PDF](#导出-pdf) · [Word 正文编辑](#word-正文编辑) · [合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
+[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [PPT 翻页与总览](#powerpoint-翻页与缩略图) · [导出 PDF](#导出-pdf) · [Word 正文编辑](#word-正文编辑) · [合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
 
 ## 安装与升级
 
-1. [下载 coffice 0.6.11 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.11/coffice-0.6.11-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
+1. [下载 coffice 0.6.12 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.12/coffice-0.6.12-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
 2. 升级前先确认文档已保存，按 **⌘Q** 完全退出旧版 coffice。打开 DMG，将 **coffice.app** 拖到 **Applications（应用程序）**。Finder 询问时选择「替换」。
-3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.11**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
+3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.12**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
 
 > **首次打开**　应用使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256，再参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
 
 <details>
 <summary>如何核对下载文件，或从「本地文档」升级</summary>
 
-若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.11 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.11)上的 SHA-256 比对。若不一致，请勿安装。
+若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.12 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.12)上的 SHA-256 比对。若不一致，请勿安装。
 
 ```sh
-shasum -a 256 ~/Downloads/coffice-0.6.11-macOS-universal.dmg
+shasum -a 256 ~/Downloads/coffice-0.6.12-macOS-universal.dmg
 ```
 
 从「本地文档」升级时，Finder 不会自动替换旧文件名。确认新版工作正常后，可将「应用程序」中的 `本地文档.app` 移到废纸篓。更换应用名称不会影响已有文件。
@@ -45,7 +45,7 @@ shasum -a 256 ~/Downloads/coffice-0.6.11-macOS-universal.dmg
 | --- | --- | --- |
 | Excel `.xlsx` | 编辑数据和公式、离线重算、排序筛选、格式刷、批量填充、冻结窗格、合并单元格、分页预览、导出当前工作表为 PDF | 不运行宏。部分函数和外部引用无法重算，注意底部提示 |
 | Word `.docx` | 直接编辑正文和表格文字、跟踪修订、回复批注、对比文档、导出正文或红线版 PDF | 受保护或带数字签名的文件只读。复杂修订请在 Word 中复核 |
-| PowerPoint `.pptx` | 点文字直接改，拖动文本框和图片，调整大小、换图、调页序、导出整份 PDF | 静态显示。组合、旋转、图表、SmartArt 和动画等支持有限 |
+| PowerPoint `.pptx` | 方向键翻页、缩略图总览、直接改文字、移动和缩放对象、换图、调页序、导出整份 PDF | 静态显示。组合、旋转、图表、SmartArt 和动画等支持有限 |
 | PDF `.pdf` | 阅读、查找、高亮选中文字、添加文字批注、把另一份 PDF 追加到末尾 | 不改写原有正文。带签名栏、加密或受限的文件可能只读 |
 
 ### 旧版 Office 文件
@@ -188,10 +188,24 @@ shasum -a 256 ~/Downloads/coffice-0.6.11-macOS-universal.dmg
 
 详细的[函数范围与限制](docs/development.md#excel-离线重算)包括工作日、财务、正则表达式和统计函数。
 
-### PowerPoint 和 PDF
+### PowerPoint 翻页与缩略图
 
-- **PowerPoint**　点文本框中的文字输入，回车结束。拖绿色边框移动文本框，拖图片移动图片，拖角点缩放。Esc 取消拖动。左侧可调页序，右侧可换图或修改文字片段。缩放时按原始页面尺寸排版，减少文字重新换行。保存后选「文件 → 导出全部幻灯片为 PDF…」。
-- **PDF**　选中文字后高亮，或在当前页添加批注。从批注列表可跳回对应页面。合并时会把选中的 PDF 接到当前文档末尾，按 ⌘S 后写回当前文件。
+打开 `.pptx` 后，用 **← / ↑** 看上一张，用 **→ / ↓** 看下一张。也可以点窗口底部中央的「上一张」「下一张」。全屏或收起侧栏后，这些操作仍然可用。
+
+**想按画面找一页？** 点底部「全部缩略图」或按 **⌘2**。例如，在下面这份虚构的咖啡店月报中，单击第 6 张就能直接查看客流高峰。
+
+![coffice 0.6.12 的缩略图总览，八张幻灯片分两行排列，第 2 张带有绿色选框](docs/images/slides.png)
+
+- **键盘选页**　在总览里用方向键移动绿色选框，按回车打开选中页。只想看看其他页的内容，按 **Esc** 或点「返回单页」即可回到原页。移动选框不会改变页序。
+- **编辑文字**　点文本框中的文字即可输入，按回车结束。编辑时方向键控制光标。右侧栏可以逐段替换文字或换图。
+- **移动对象和调整页序**　拖绿色边框移动文本框，拖图片移动图片，拖角点缩放。按 Esc 取消拖动。左侧页码列表下方的上下箭头会改变页序，按 **⌘S** 保存到原文件。
+- **分享**　按 **⌘S** 保存修改后，选「文件 → 导出全部幻灯片为 PDF…」。每张幻灯片对应一页静态 PDF。
+
+总览会先加载屏幕附近的缩略图，长文稿快速滚动时，图片可能稍后出现。旧格式 `.ppt` 使用 macOS 快速查看，暂不支持这套总览操作。
+
+### PDF 批注与合并
+
+选中文字后可添加高亮，也可以在当前页添加文字批注。点批注列表中的记录可跳回对应页面。点「合并 PDF…」会把选中的 PDF 接到当前文档末尾，按 **⌘S** 后写回当前文件。
 
 ### 快捷键
 
@@ -203,6 +217,10 @@ shasum -a 256 ~/Downloads/coffice-0.6.11-macOS-universal.dmg
 
 | 窗口与布局 | 操作 |
 | --- | --- |
+| ← / ↑ 或 Page Up | PPTX 上一张 |
+| → / ↓ 或 Page Down | PPTX 下一张 |
+| ⌘2 | 在 PPTX 单页和缩略图总览之间切换 |
+| 方向键、回车、Esc | 在总览中选页、打开选中页、返回原页 |
 | ⌃⌘2 | 与上一份文档左右并排 |
 | ⌃⌘F | 进入或退出全屏 |
 | ⇧⌘F | 开启或退出专注查看 |
@@ -237,7 +255,7 @@ open dist/coffice.app
 ```sh
 ./Checks/run.sh                     # 文件读写、预览、重算、搜索和保存冲突
 ./Checks/run.sh --calculation-only  # 仅测试 Excel 公式重算
-./Checks/editing.sh                 # 旧格式转换、多窗口、格式刷、原页编辑、Excel 和 PPT 的 PDF 导出与中文查找
+./Checks/editing.sh                 # 旧格式转换、多窗口、原页编辑、PPT 翻页与总览、Excel 和 PPT 的 PDF 导出
 ./Checks/review.sh                  # DOCX 编辑、修订与批注、分页、PDF 中文复制和查找
 ```
 

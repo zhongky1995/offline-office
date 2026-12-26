@@ -97,7 +97,13 @@ final class OfficePackage {
     func hasPart(_ path: String) -> Bool {
         overlay[path] != nil || (entries.contains(path) && !removed.contains(path))
     }
-    private let cache: NSCache<NSString, NSData>
+    private var cache: NSCache<NSString, NSData>
+
+    private static func newCache() -> NSCache<NSString, NSData> {
+        let result = NSCache<NSString, NSData>()
+        result.totalCostLimit = 8 * 1024 * 1024
+        return result
+    }
 
     // Edits and history share the archive on disk, with only changed parts in memory.
     // Keep the version from open/save so a restore never bypasses conflict checks.
@@ -118,8 +124,7 @@ final class OfficePackage {
 
     init(_ url: URL) throws {
         self.url = url
-        cache = NSCache()
-        cache.totalCostLimit = 8 * 1024 * 1024
+        cache = Self.newCache()
         version = try FileVersion(url)
         let data = try localCommand("/usr/bin/unzip", ["-Z", "-1", url.path], limit: 8 * 1024 * 1024)
         guard let listing = String(data: data, encoding: .utf8) else {
@@ -256,7 +261,9 @@ final class OfficePackage {
         version = try replaceOriginal(url, expected: version) { draft in
             try Self.updateArchive(draft, parts: parts, removed: draftParts.removed)
         }
-        cache.removeAllObjects()
+        // A slide prefetch from the previous archive may still be finishing.
+        // Keep it from inserting stale bytes into the new version's cache.
+        cache = Self.newCache()
         entries.subtract(draftParts.removed)
         removed.removeAll()
         entries.formUnion(parts.keys)

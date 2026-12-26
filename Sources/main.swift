@@ -44,6 +44,7 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         let view = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
+        add("全部幻灯片", #selector(toggleSlides), "2", to: viewMenu)
         add("专注查看", #selector(toggleFocus), "f", to: viewMenu, modifiers: [.command, .shift])
         add("隐藏工具栏", #selector(toggleToolbar), "t", to: viewMenu, modifiers: [.command, .option])
         add("隐藏右侧栏", #selector(toggleInspector), "s", to: viewMenu, modifiers: [.command, .option])
@@ -104,6 +105,7 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc private func findPrevious() { workspace?.find(-1) }
     @objc private func toggleInspector() { workspace?.toggleInspector() }
     @objc private func toggleToolbar() { workspace?.toggleToolbar() }
+    @objc private func toggleSlides() { workspace?.toggleSlideOverview() }
     @objc private func toggleFocus() { workspace?.toggleFocus() }
     @objc private func toggleWindowFullScreen() { window?.toggleFullScreen(nil) }
 
@@ -125,6 +127,9 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         guard let workspace else { return false }
         switch menuItem.action {
+        case #selector(toggleSlides):
+            menuItem.title = workspace.slideOverview ? "返回单页" : "全部幻灯片"
+            return workspace.canShowSlides
         case #selector(toggleFocus):
             menuItem.title = workspace.isFocused ? "退出专注查看" : "专注查看"
             return workspace.editor != nil
@@ -146,7 +151,7 @@ final class OfficeApp: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case #selector(findDocument): return workspace.canSearch
         case #selector(findNext), #selector(findPrevious):
             return workspace.canSearch && workspace.showFind && !workspace.findText.isEmpty && !workspace.findScanning
-        case #selector(fitWidth), #selector(fitPage): return workspace.canvasDocument != nil || workspace.slideCanvas != nil || workspace.wordCanvas != nil
+        case #selector(fitWidth), #selector(fitPage): return !workspace.slideOverview && (workspace.canvasDocument != nil || workspace.slideCanvas != nil || workspace.wordCanvas != nil)
         case #selector(zoomIn), #selector(zoomOut), #selector(actualSize): return workspace.canZoom
         default: return true
         }

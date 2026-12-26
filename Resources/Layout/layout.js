@@ -42,7 +42,7 @@ function pageCharacters(page) {
     return [...new Set(page.textContent.match(/[\u2E80-\u2FDF\u3400-\u9FFF\uF900-\uFAFF]/g))].join("");
 }
 
-async function showSlide(deck, slide, target = root) {
+function slideArtwork(deck, slide) {
     const markup = Slides.renderSlideToSvg(deck, slide);
     const svg = new DOMParser().parseFromString(markup, "image/svg+xml").documentElement;
     if (svg.localName !== "svg") throw Error("Invalid slide");
@@ -66,8 +66,12 @@ async function showSlide(deck, slide, target = root) {
         box.setAttribute("y", Number(box.getAttribute("y")) + Number(offset[2] || 0));
         div.style.translate = "none";
     }
-    target.replaceChildren(document.importNode(svg, true));
-    const page = target.firstElementChild;
+    return {page:document.adoptNode(svg), cost:markup.length};
+}
+
+async function showSlide(deck, slide, target = root) {
+    const {page} = slideArtwork(deck, slide);
+    target.replaceChildren(page);
     const { width, height } = page.viewBox.baseVal;
     page.style.width = width + "px";
     page.style.height = height + "px";
@@ -484,7 +488,14 @@ async function wordPages(bytes, live = null, surface = root, styles = document.c
     });
 }
 
-const bytes = Uint8Array.from(atob(input), c => c.charCodeAt(0));
+// Uint8Array.from(string, callback) iterates the entire archive as characters.
+function decodeArchive(value) {
+    if (Uint8Array.fromBase64) return Uint8Array.fromBase64(value);
+    const raw = atob(value), bytes = new Uint8Array(raw.length);
+    for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
+    return bytes;
+}
+const bytes = decodeArchive(input);
 if (typeof editing !== "undefined") return isWord ? await startEditing(editing) : await startSlideEditor(editing,bytes);
 if (isWord) return await wordPages(bytes);
 const deck = await Slides.loadPresentation(bytes);

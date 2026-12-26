@@ -863,6 +863,52 @@ guard let canvas = w.slideCanvas else { throw OfficeError("missing slide editor"
 win.contentView = canvas.view
 waitFor { !w.previewBusy }
 expect(w.slideCanvas != nil, "live slide failed to render")
+func testOverview() {
+    waitFor { w.slideImages[0] != nil }
+    let panels = w.panels
+    expect(w.slideKey("ArrowLeft") && w.index == 0, "stop at slide 1")
+    w.toggleSlideOverview()
+    waitFor { w.overviewColumns > 1 }
+    waitFor { js("return String([...document.querySelectorAll('#slides button>div')].filter(x=>x.shadowRoot?.querySelector('svg')).length)") == "2" }
+    expect(w.slideOverview && !w.inspectorVisible && !w.canZoom, "thumbnail overview")
+    expect(js("return document.querySelector('#slides button>div').shadowRoot.textContent").contains("方案摘要"), "actual slide thumbnail")
+    w.slideKey("ArrowRight")
+    expect(w.overviewIndex == 1 && w.index == 0, "move focus without opening")
+    w.slideKey("Escape")
+    expect(!w.slideOverview && w.index == 0 && w.panels == panels, "escape restores layout")
+    w.toggleSlideOverview()
+    w.slideKey("ArrowRight")
+    w.slideKey("Enter")
+    waitFor { !w.previewBusy }
+    expect(!w.slideOverview && w.index == 1 && !w.isDirty, "enter opens selected slide")
+    w.toggleSlideOverview()
+    _ = js("document.querySelector('#slides button').click()")
+    waitFor { !w.slideOverview && !w.previewBusy && w.index == 0 }
+    _ = js("""
+        const p = document.querySelector('p[data-edit]');
+        p.focus();
+        p.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
+        p.blur();
+        document.body.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowDown",bubbles:true,shiftKey:true}));
+    """)
+    pause(0.12)
+    expect(w.index == 0 && !w.isDirty, "no navigation while editing or selecting text")
+    _ = js("document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true}))")
+    waitFor { w.index == 1 && !w.previewBusy }
+    w.slideKey("ArrowDown")
+    expect(w.index == 1, "stop at last page")
+    w.slideKey("ArrowUp")
+    waitFor { !w.previewBusy }
+    expect(w.index == 0 && !w.isDirty, "slide keys do not edit document")
+    for i in 1...9 { w.selectSlide(i % 2) }
+    waitFor { !w.previewBusy }
+    expect(w.index == 1 && js("return document.querySelector('#paper').textContent").contains("保留的页面"),
+           "rapid jumps finish on the requested page")
+    w.selectSlide(0)
+    waitFor { !w.previewBusy }
+    print("PPTX thumbnail overview, keyboard, click, escape and caret isolation OK")
+}
+testOverview()
 func slideMouse(_ selector: String, dx: CGFloat = 0, dy: CGFloat = 0) throws {
     let view = canvas.view
     let point = js("""
@@ -909,6 +955,9 @@ expect(abs(moved[0] - 1248640) < 100 && abs(moved[1] - 2816560) < 100, "zoom-ind
 try slideMouse("#border [data-edge=se]", dx: 27, dy: 27)
 let resized = w.slide!.pageObjects[1].frame!
 expect(resized[2] > moved[2] && resized[2] == resized[3], "image aspect ratio")
+w.toggleSlideOverview()
+waitFor { w.slideOverview && !w.previewBusy && js("return document.querySelector('#slides button>div')?.shadowRoot?.textContent || ''").contains("中") }
+w.slideKey("Escape")
 expect(w.save(), "save canvas")
 let roundtrip = try Presentation(liveDeck)
 let firstSlide = try roundtrip.slide(0)

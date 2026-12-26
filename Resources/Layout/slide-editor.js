@@ -17,6 +17,15 @@ async function startSlideEditor(initial, raw) {
         "#border [data-edge]{background:white;border:1.5px solid #087e72;width:10px;height:10px;border-radius:2px;transform:translate(-50%,-50%)}",
         "#border .bar{cursor:move}",
         "#border .grip{height:16px;width:36px;border-radius:6px;background:#087e72;color:white;left:50%;top:-21px;transform:translateX(-50%);text-align:center;font:700 13px/12px system-ui;cursor:move}",
+        "body.overview{display:block;min-width:0;min-height:0;padding:0;background:#eff0f2}",
+        ".overview #paper{display:none}",
+        "#slides{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(216px,100%),1fr));gap:18px 24px;padding:26px}",
+        "#slides button{background:none;border:0;padding:0;min-width:0;cursor:pointer;color:#535b60;font:500 13px system-ui;scroll-margin:22px}",
+        "#slides button>div{aspect-ratio:var(--ratio);background:white;overflow:hidden;border-radius:4px;box-shadow:0 1px 4px #0002;pointer-events:none}",
+        "#slides span{display:inline-block;border-radius:12px;margin-top:9px;padding:2px 10px;font-variant-numeric:tabular-nums}",
+        "#slides button:hover>div{outline:2px solid #6fada4}",
+        "#slides button[aria-current]>div{outline:3px solid #117669;outline-offset:2px}",
+        "#slides button[aria-current] span{color:white;background:#117669}",
         "body.busy{cursor:progress}body.busy #paper{pointer-events:none}"
     ].join("\n");
     document.head.append(style);
@@ -78,7 +87,7 @@ async function startSlideEditor(initial, raw) {
         outline();
         send("zoom",{percent:Math.round(scale/0.0075)});
     }
-    addEventListener("resize",()=>size());
+    addEventListener("resize",()=>grid ? measureGrid() : size());
 
     // Transform the artwork (including clipping paths) as a unit. Compensate
     // the text's scale separately so changing a frame reflows its text.
@@ -154,6 +163,14 @@ async function startSlideEditor(initial, raw) {
     });
     document.addEventListener("keydown",e=>{
         if (e.isComposing || composing) return;
+        if (!drag && !e.shiftKey && !e.metaKey && !e.altKey && !e.ctrlKey &&
+            !e.target.isContentEditable && !document.activeElement?.isContentEditable &&
+            (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","PageUp","PageDown"].includes(e.key) ||
+             (grid && (e.key==="Escape" || e.key==="Enter")))) {
+            e.preventDefault();
+            send("key",{key:e.key});
+            return;
+        }
         if (e.key==="Escape") {
             e.preventDefault();
             if (drag) endDrag(false);
@@ -268,8 +285,118 @@ async function startSlideEditor(initial, raw) {
         select(items.get(id)||null,false);
         if (selected && !border.hidden) border.scrollIntoView({block:"nearest",inline:"nearest"});
     }
+    // Keep only a few pristine slides. Bind edit handles to a clone, never to a
+    // thumbnail. A new presentation snapshot invalidates the entire cache.
+    const cache = new Map();
+    let cost = 0, warm;
+    function artwork(i) {
+        let entry = cache.get(i);
+        if (entry) cache.delete(i);
+        else {
+            entry = slideArtwork(deck, Slides.getSlides(deck)[i]);
+            if (entry.cost > 3000000) return entry.page;
+            cost += entry.cost;
+        }
+        cache.set(i, entry);
+        while (cache.size > 6 || cost > 6000000) {
+            const oldest = cache.keys().next().value;
+            cost -= cache.get(oldest).cost;
+            cache.delete(oldest);
+        }
+        return entry.page.cloneNode(true);
+    }
+    let grid, cursor, observer, paintTimer, scrollPosition;
+    const pending = new Set();
+    function paintVisible() {
+        paintTimer = null;
+        if (!grid || !pending.size) return;
+        const button = pending.values().next().value;
+        pending.delete(button);
+        const frame = button.firstElementChild;
+        try {
+            const page = artwork(Number(button.dataset.index));
+            page.style.cssText = "display:block;width:100%;height:100%";
+            const rules = document.createElement("style");
+            rules.textContent = "svg p[data-pptx-paragraph]{white-space:pre-wrap}";
+            // Each slide may reuse the same clip path, gradient and shape IDs.
+            (frame.shadowRoot || frame.attachShadow({mode:"open"})).replaceChildren(rules,page);
+        } catch {
+            frame.textContent = "无法预览";
+        }
+        if (pending.size) paintTimer = setTimeout(paintVisible, 8);
+    }
+    function measureGrid() {
+        if (!grid) return;
+        const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
+        send("columns",{count:columns});
+        cursor?.scrollIntoView({block:"nearest"});
+    }
+    function overview(i) {
+        if (i === null) {
+            if (!grid) return;
+            observer.disconnect();
+            pending.clear();
+            clearTimeout(paintTimer);
+            paintTimer = null;
+            grid.remove();
+            grid = cursor = observer = null;
+            root.classList.remove("overview");
+            size();
+            scrollTo(...scrollPosition);
+            return;
+        }
+        clearTimeout(warm);
+        if (!grid) {
+            endDrag(false);
+            document.activeElement?.blur();
+            select(null);
+            scrollPosition = [scrollX, scrollY];
+            grid = document.createElement("div");
+            grid.id = "slides";
+            grid.style.setProperty("--ratio", width + "/" + height);
+            const count = Slides.getSlides(deck).length;
+            for (let n=0;n<count;n++) {
+                const button = document.createElement("button");
+                button.dataset.index = n;
+                button.tabIndex = -1;
+                button.setAttribute("aria-label", "打开第 " + (n+1) + " 张幻灯片");
+                const frame = document.createElement("div");
+                frame.setAttribute("aria-hidden","true");
+                const number = document.createElement("span");
+                number.textContent = n+1;
+                button.append(frame,number);
+                grid.append(button);
+            }
+            grid.addEventListener("click", e=>{
+                const tile = e.target.closest("button");
+                if (tile) send("open",{index:Number(tile.dataset.index)});
+            });
+            root.classList.add("overview");
+            root.append(grid);
+            observer = new IntersectionObserver((entries, source)=>{
+                if (source !== observer) return;
+                for (const {target,isIntersecting} of entries) {
+                    if (isIntersecting) pending.add(target);
+                    else {
+                        pending.delete(target);
+                        target.firstElementChild.shadowRoot?.replaceChildren();
+                    }
+                }
+                if (pending.size && !paintTimer) paintTimer = setTimeout(paintVisible,0);
+            }, {rootMargin:"100px 0px"});
+            for (const button of grid.children) observer.observe(button);
+            measureGrid();
+        }
+        cursor?.removeAttribute("aria-current");
+        cursor = grid.children[i];
+        cursor.setAttribute("aria-current","true");
+        cursor.scrollIntoView({block:"nearest"});
+    }
+
     async function display(data, inputBytes) {
         const turn=++request;
+        clearTimeout(warm);
+        if (grid) overview(null);
         endDrag(false);
         select(null); composing=false; hint=null;
         root.classList.add("busy");
@@ -277,15 +404,15 @@ async function startSlideEditor(initial, raw) {
             const next=await Slides.loadPresentation(inputBytes);
             if (turn!==request) return;
             deck=next;
+            cache.clear(); cost=0;
         }
-        const stage = document.createElement("div");
-        await showSlide(deck,Slides.getSlides(deck)[data.index],stage);
-        if (turn!==request) return;
         epoch=data.epoch;
         items.clear();
-        svg=stage.firstElementChild;
-        art.replaceChildren(svg);
+        svg=artwork(data.index);
         width=svg.viewBox.baseVal.width; height=svg.viewBox.baseVal.height;
+        svg.style.width=css(width);
+        svg.style.height=css(height);
+        art.replaceChildren(svg);
         for (const item of data.objects) bind(item);
         size();
         // The detached stage cannot request web fonts until it is mounted.
@@ -293,8 +420,12 @@ async function startSlideEditor(initial, raw) {
         if (turn !== request) return;
         root.classList.remove("busy");
         send("ready",{});
+        warm=setTimeout(()=>{
+            if (turn!==request || grid || data.index+1>=Slides.getSlides(deck).length) return;
+            try { artwork(data.index+1); } catch { /* Handle a bad page only when opened. */ }
+        },160);
     }
-    globalThis.slidePage={display,highlight,size};
+    globalThis.slidePage={display,highlight,size,overview,reload:(data,s)=>display(data,decodeArchive(s))};
     await display(initial,raw);
     return true;
 }

@@ -17,6 +17,8 @@ final class SlideCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
     private var initialized = false
     private var epoch = 0
     private var needsDeck = true
+    private var drawing = false
+    private var jumpPending = false
     private var pendingHighlight: String?
     private var timeout: DispatchWorkItem?
     private var work: DispatchWorkItem?
@@ -61,6 +63,15 @@ final class SlideCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
         guard let w = workspace, case .presentation(let deck) = w.editor, let slide = w.slide else { return }
         if reload { needsDeck = true }
         guard loaded else { return }
+        // Coalesce rapid page changes. A single in-flight draw is enough,
+        // even while the first request is still decoding the archive.
+        if drawing && !reload {
+            jumpPending = true
+            pendingHighlight = nil
+            return
+        }
+        jumpPending = false
+        drawing = true
         epoch += 1
         let id = epoch
         work?.cancel()
@@ -85,7 +96,7 @@ final class SlideCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
                 guard let self, self.epoch == id, let workspace = self.workspace else { return }
                 guard case .success(let input) = result else { workspace.slideFailed(); return }
                 if self.initialized {
-                    self.run("await slidePage.display(data,Uint8Array.from(atob(input), c=>c.charCodeAt(0)))",
+                    self.run("await slidePage.reload(data,input)",
                              ["input":input.base64,"data":data])
                 } else {
                     self.initialized = true
@@ -104,6 +115,16 @@ final class SlideCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
         }
     }
 
+    func overview(_ index: Int?) {
+        guard initialized, let w = workspace, !w.previewBusy else { return }
+        if let index {
+            if needsDeck { show(); return }
+            run("slidePage.overview(i)", ["i":index])
+        } else {
+            run("slidePage.overview(null)", [:])
+        }
+    }
+
     func zoom(_ mode: PageZoom, percent: Int = 100) {
         guard initialized, workspace?.previewBusy == false else { return }
         if mode == .manual { run("slidePage.size(n)", ["n": percent]) }
@@ -119,18 +140,40 @@ final class SlideCanvas: NSObject, WKNavigationDelegate, WKScriptMessageHandler 
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let w = workspace, w.slideCanvas === self, message.frameInfo.isMainFrame,
-              let data = message.body as? [String: Any], data["epoch"] as? Int == epoch,
+              let data = message.body as? [String: Any],
               let kind = data["kind"] as? String else { return }
+        if kind == "key", let key = data["key"] as? String {
+            w.slideKey(key)
+            return
+        }
+        guard data["epoch"] as? Int == epoch else { return }
+        if kind == "columns", w.slideOverview, let count = data["count"] as? Int {
+            w.overviewColumns = max(1, count)
+            return
+        }
+        if kind == "open", w.slideOverview, let index = data["index"] as? Int {
+            w.selectSlide(index)
+            return
+        }
         if kind == "ready" {
             timeout?.cancel()
             needsDeck = false
+            drawing = false
+            if jumpPending {
+                let highlight = pendingHighlight
+                show()
+                pendingHighlight = highlight
+                return
+            }
             w.slideLoading(false)
+            if w.slideOverview { overview(w.overviewIndex) }
             if let id = pendingHighlight {
                 pendingHighlight = nil
                 run("slidePage.highlight(id)", ["id":id])
             }
             return
         }
+        guard !jumpPending else { return }
         if kind == "zoom", let percent = data["percent"] as? Int { w.slideZoom(percent); return }
         if kind == "undo" || kind == "redo" { w.undo(kind == "redo"); return }
         guard let id = data["id"] as? String else { return }

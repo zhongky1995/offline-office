@@ -9,6 +9,19 @@ final class DocumentWindow: NSWindow {
             workspace.cancelFormatPainter()
             return
         }
+        if event.type == .keyDown, attachedSheet == nil, case .presentation = workspace.editor,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           !(firstResponder is NSText), !(firstResponder is NSTextField), !(firstResponder is NSSlider) {
+            // WebKit handles its own keys so marked text, carets and drags keep priority.
+            let responder = firstResponder as? NSView
+            if let canvas = workspace.slideCanvas, responder === canvas.view || responder?.isDescendant(of: canvas.view) == true {
+                super.sendEvent(event)
+                return
+            }
+            let keys: [UInt16: String] = [123:"ArrowLeft",124:"ArrowRight",125:"ArrowDown",126:"ArrowUp",
+                                          116:"PageUp",121:"PageDown",53:"Escape",36:"Enter",76:"Enter"]
+            if let key = keys[event.keyCode], workspace.slideKey(key) { return }
+        }
         super.sendEvent(event)
     }
 }

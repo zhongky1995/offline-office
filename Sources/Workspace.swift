@@ -65,7 +65,12 @@ final class Workspace: ObservableObject {
     }
 
     @Published private(set) var panels = Panels() {
-        didSet { if !panels.toolbar { cancelFormatPainter() } }
+        didSet {
+            if !panels.toolbar { cancelFormatPainter() }
+            if panels.inspector != oldValue.inspector, case .presentation(let deck) = editor, slide != nil {
+                updateSlideImages(deck)
+            }
+        }
     }
     @Published private var beforeFocus: Panels?
     private var beforeFullScreen: (panels: Panels, focus: Panels?)?
@@ -78,6 +83,7 @@ final class Workspace: ObservableObject {
         set { panels.inspector = newValue }
     }
     var canToggleInspector: Bool {
+        if slideOverview { return false }
         switch editor {
         case .workbook: return showingGrid || showFind
         case .word: return canReview
@@ -86,6 +92,7 @@ final class Workspace: ObservableObject {
         }
     }
     var inspectorVisible: Bool {
+        if slideOverview { return false }
         if case .workbook = editor, showFind { return panels.results }
         return canToggleInspector && panels.inspector
     }
@@ -438,6 +445,7 @@ final class Workspace: ObservableObject {
                 if showSheetLayout { previewSheet(next) }
             case .presentation(let old):
                 let next = try Presentation(package: OfficePackage(base: old.package, parts: item.parts))
+                if slideOverview { toggleSlideOverview() }
                 slide = try next.slide(item.index)
                 editor = .presentation(next)
                 index = item.index
@@ -584,11 +592,13 @@ final class Workspace: ObservableObject {
         }
     }
 
-    var canZoom: Bool { slideCanvas != nil || showingGrid || canvasDocument != nil || wordCanvas != nil }
+    var canZoom: Bool { !slideOverview && (slideCanvas != nil || showingGrid || canvasDocument != nil || wordCanvas != nil) }
     var displayedZoom: Int { showingGrid ? gridZoomPercent : zoomPercent }
     var zoomRange: ClosedRange<Double> { showingGrid ? 25...300 : 10...500 }
 
-    var slidePreviewIndex: Int {
+    var slidePreviewIndex: Int { previewPage(for: index) }
+
+    func previewPage(for index: Int) -> Int {
         guard case .presentation(let presentation) = editor, presentation.paths.indices.contains(index) else { return index }
         return previewPaths.firstIndex(of: presentation.paths[index]) ?? index
     }
@@ -754,6 +764,9 @@ final class Workspace: ObservableObject {
         savedID = stateID
         caret = 0
         lastTyping = .distantPast
+        slideAssets.cancelAllOperations()
+        assetRequest = UUID()
+        slideOverview = false
         slideCanvas?.stop()
         slideCanvas = nil
         typingTarget = nil
@@ -766,6 +779,7 @@ final class Workspace: ObservableObject {
         reviewView = .final
         reviewItems = []
         wordPreviewData = nil
+        slide = nil
         panels = Panels()
         beforeFocus = nil
         beforeFullScreen = nil
@@ -779,7 +793,6 @@ final class Workspace: ObservableObject {
         self.editor = editor
         sheet = nil
         selectionEnd = nil
-        slide = nil
         selectedRun = nil
         slideImages = [:]
         showSort = false
@@ -1228,6 +1241,7 @@ final class Workspace: ObservableObject {
     func slideFailed() {
         guard let canvas = slideCanvas, case .presentation(let deck) = editor else { return }
         canvas.stop()
+        slideOverview = false
         slideCanvas = nil
         message = "直接编辑暂不可用，可用右侧列表修改文字。"
         startPreview(.slides, snapshot: deck.previewSnapshot)
@@ -1266,7 +1280,63 @@ final class Workspace: ObservableObject {
         caret = range.location + replacement.utf16.count
     }
 
+    @Published private(set) var slideOverview = false
+    @Published var showSlideProgress = false
+    @Published private(set) var overviewIndex = 0
+    var overviewColumns = 1
+
+    var canShowSlides: Bool {
+        guard case .presentation = editor else { return false }
+        return slideOverview || (!previewBusy && (slideCanvas != nil || preview != nil))
+    }
+
+    func toggleSlideOverview() {
+        guard canShowSlides else { return }
+        if slideOverview {
+            slideOverview = false
+            slideCanvas?.overview(nil)
+        } else {
+            do { try commit() } catch { show(error, title: "无法应用当前修改"); return }
+            window?.makeFirstResponder(nil)
+            overviewIndex = index
+            overviewColumns = 1
+            slideOverview = true
+            slideCanvas?.overview(index)
+        }
+    }
+
+    @discardableResult
+    func slideKey(_ key: String) -> Bool {
+        guard case .presentation(let deck) = editor else { return false }
+        if slideOverview {
+            switch key {
+            case "Escape": toggleSlideOverview(); return true
+            case "Enter": selectSlide(overviewIndex); return true
+            default: break
+            }
+        }
+        let delta: Int
+        switch key {
+        case "ArrowLeft", "PageUp": delta = -1
+        case "ArrowRight", "PageDown": delta = 1
+        case "ArrowUp": delta = slideOverview ? -overviewColumns : -1
+        case "ArrowDown": delta = slideOverview ? overviewColumns : 1
+        default: return false
+        }
+        if slideOverview {
+            let target = overviewIndex + delta
+            if deck.paths.indices.contains(target) {
+                overviewIndex = target
+                slideCanvas?.overview(target)
+            }
+        } else {
+            selectSlide(index + delta)
+        }
+        return true
+    }
+
     func selectSlide(_ newIndex: Int) {
+        if slideOverview { toggleSlideOverview() }
         guard index != newIndex, case .presentation(let presentation) = editor,
               presentation.paths.indices.contains(newIndex) else { return }
         do {
@@ -1293,17 +1363,24 @@ final class Workspace: ObservableObject {
         } catch { show(error, title: "无法调整页序") }
     }
 
+    private let slideAssets: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+    private var assetRequest = UUID()
+
     private func updateSlideImages(_ presentation: Presentation) {
-        var images: [Int: NSImage] = [:]
-        if let slide {
-            for position in slide.pictures.indices.prefix(30) {
-                if let data = try? presentation.imageData(slide: index, picture: position),
-                   let image = NSImage(data: data) {
-                    images[position] = image
-                }
+        let request = UUID()
+        assetRequest = request
+        if !slideImages.isEmpty { slideImages = [:] }
+        presentation.prepareSlideAssets(at: index, inspector: panels.inspector, queue: slideAssets) { [weak self] images in
+            DispatchQueue.main.async {
+                guard let self, self.assetRequest == request else { return }
+                self.slideImages = images.mapValues { NSImage(cgImage: $0, size: .zero) }
             }
         }
-        slideImages = images
     }
 
     func replaceSlideImage(_ picture: Int) {
@@ -1318,7 +1395,7 @@ final class Workspace: ObservableObject {
             let image = try SlideImage(source)
             let before = capture()
             try presentation.replaceImage(slide: index, picture: picture, with: image)
-            slideImages[picture] = NSImage(data: image.data)
+            updateSlideImages(presentation)
             markChanged("已更换图片，按 ⌘S 保存", before: before)
             repaintSlide(presentation)
         } catch { show(error, title: "无法更换图片") }
@@ -1722,6 +1799,7 @@ final class Workspace: ObservableObject {
     }
 
     func openFind() {
+        if slideOverview { toggleSlideOverview() }
         cancelFormatPainter()
         guard canSearch else { return }
         panels.find = true

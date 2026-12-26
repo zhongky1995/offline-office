@@ -423,12 +423,6 @@ struct WorkspaceView: View {
             if workspace.showSheetLayout {
                 Button("返回网格") { workspace.toggleSheetLayout() }.fixedSize()
             }
-        } else if case .presentation(let deck) = workspace.editor, !workspace.panels.navigation {
-            Button { workspace.selectSlide(workspace.index-1) } label: { Image(systemName: "chevron.left") }
-                .disabled(workspace.index == 0).accessibilityLabel("上一张幻灯片")
-            Text("\(workspace.index+1) / \(deck.paths.count)").monospacedDigit().fixedSize()
-            Button { workspace.selectSlide(workspace.index+1) } label: { Image(systemName: "chevron.right") }
-                .disabled(workspace.index+1 >= deck.paths.count).accessibilityLabel("下一张幻灯片")
         }
     }
 
@@ -447,7 +441,7 @@ struct WorkspaceView: View {
 
     private var layoutControls: some View {
         HStack(spacing: 4) {
-            if case .presentation = workspace.editor {
+            if case .presentation = workspace.editor, !workspace.slideOverview {
                 panelButton("sidebar.left", workspace.panels.navigation ? "隐藏幻灯片列表" : "显示幻灯片列表",
                             active: workspace.panels.navigation, action: workspace.toggleSlideList)
             } else if case .word = workspace.editor, !workspace.panels.toolbar {
@@ -974,39 +968,122 @@ private struct PresentationView: View {
     let presentation: Presentation
 
     var body: some View {
-        HStack(spacing: 0) {
-            if workspace.panels.navigation {
-                VStack(spacing: 0) {
-                    ScrollView {
-                        LazyVStack(spacing: 5) {
-                            ForEach(presentation.paths.indices, id: \.self) { index in
-                            Button { workspace.selectSlide(index) } label: {
-                                Text(String(index + 1))
-                                    .font(.system(size: 12, weight: workspace.index == index ? .semibold : .regular, design: .monospaced))
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 31)
-                                    .background(workspace.index == index ? accent.opacity(0.16) : Color.clear,
-                                                in: RoundedRectangle(cornerRadius: 6))
+        VStack(spacing: 0) {
+            pages
+            Divider()
+            HStack(spacing: 12) {
+                if workspace.slideOverview {
+                    Text("第 \(workspace.overviewIndex + 1) / \(presentation.paths.count) 张")
+                        .monospacedDigit().fontWeight(.medium)
+                    Text("方向键选择 · 回车打开 · Esc 返回").foregroundStyle(.secondary)
+                } else {
+                    turn(-1)
+                    Text("\(workspace.index + 1) / \(presentation.paths.count)")
+                        .monospacedDigit().fontWeight(.medium).frame(minWidth: 62)
+                    turn(1)
+                    Divider().frame(height: 20)
+                }
+                Button(action: workspace.toggleSlideOverview) {
+                    Label(workspace.slideOverview ? "返回单页" : "全部缩略图",
+                          systemImage: workspace.slideOverview ? "rectangle" : "square.grid.2x2")
+                        .frame(minWidth: 112, minHeight: 34)
+                        .foregroundStyle(accent)
+                        .background(accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                }
+                .disabled(!workspace.canShowSlides)
+                .help(workspace.slideOverview ? "返回当前幻灯片（Esc）" : "查看全部幻灯片（⌘2）")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 13, weight: .medium))
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .background(.bar)
+        }
+    }
+
+    private func turn(_ step: Int) -> some View {
+        Button { workspace.selectSlide(workspace.index + step) } label: {
+            HStack(spacing: 7) {
+                if step < 0 { Image(systemName: "chevron.left") }
+                Text(step < 0 ? "上一张" : "下一张")
+                if step > 0 { Image(systemName: "chevron.right") }
+            }
+            .frame(width: 100, height: 34)
+            .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .disabled(!presentation.paths.indices.contains(workspace.index + step))
+        .accessibilityLabel(step < 0 ? "上一张幻灯片" : "下一张幻灯片")
+        .help(step < 0 ? "上一张（← 或 ↑）" : "下一张（→ 或 ↓）")
+    }
+
+    // Signed files and decks that cannot use the live editor have a PDF preview.
+    private func previewGrid(_ pdf: PDFDocument) -> some View {
+        GeometryReader { area in
+            let columns = max(1, Int((area.size.width - 24) / 240))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 24), count: columns), spacing: 18) {
+                        ForEach(presentation.paths.indices, id: \.self) { i in
+                            Button { workspace.selectSlide(i) } label: {
+                                VStack {
+                                    if let page = pdf.page(at: workspace.previewPage(for: i)) {
+                                        Image(nsImage: page.thumbnail(of: NSSize(width: 520, height: 380), for: .mediaBox))
+                                            .resizable().scaledToFit()
+                                            .overlay(RoundedRectangle(cornerRadius: 4)
+                                                .stroke(workspace.overviewIndex == i ? accent : .clear, lineWidth: 3))
+                                    }
+                                    Text(String(i + 1)).monospacedDigit()
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("第 \(index + 1) 张幻灯片")
+                            .buttonStyle(.plain).id(i)
                         }
-                    }
-                        .padding(9)
+                    }.padding(24)
+                }
+                .onAppear { workspace.overviewColumns = columns; proxy.scrollTo(workspace.overviewIndex) }
+                .onChange(of: columns) { workspace.overviewColumns = $0 }
+                .onChange(of: workspace.overviewIndex) { proxy.scrollTo($0) }
+            }
+        }
+    }
+
+    private var pages: some View {
+        HStack(spacing: 0) {
+            if workspace.panels.navigation && !workspace.slideOverview {
+                VStack(spacing: 0) {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 5) {
+                                ForEach(presentation.paths.indices, id: \.self) { index in
+                                    Button { workspace.selectSlide(index) } label: {
+                                        Text(String(index + 1))
+                                            .font(.system(size: 14, weight: workspace.index == index ? .semibold : .regular, design: .monospaced))
+                                            .frame(maxWidth: .infinity, minHeight: 38)
+                                            .background(workspace.index == index ? accent.opacity(0.16) : Color.clear,
+                                                        in: RoundedRectangle(cornerRadius: 6))
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain).id(index)
+                                    .accessibilityLabel("第 \(index + 1) 张幻灯片")
+                                }
+                            }.padding(8)
+                        }
+                        .onAppear { proxy.scrollTo(workspace.index) }
+                        .onChange(of: workspace.index) { proxy.scrollTo($0) }
                     }
                     Divider()
                     HStack(spacing: 6) {
-                        Button { workspace.moveSlide(-1) } label: { Image(systemName: "arrow.up") }
+                        Button { workspace.moveSlide(-1) } label: { Image(systemName: "arrow.up").frame(width: 28, height: 28) }
                             .disabled(workspace.index == 0 || presentation.package.signed)
                             .accessibilityLabel("上移当前幻灯片").help("上移当前幻灯片")
-                        Button { workspace.moveSlide(1) } label: { Image(systemName: "arrow.down") }
+                        Button { workspace.moveSlide(1) } label: { Image(systemName: "arrow.down").frame(width: 28, height: 28) }
                             .disabled(workspace.index + 1 >= presentation.paths.count || presentation.package.signed)
                             .accessibilityLabel("下移当前幻灯片").help("下移当前幻灯片")
                     }
                     .buttonStyle(.borderless)
                     .padding(.vertical, 9)
                 }
-                .frame(width: 64)
+                .frame(width: 76)
                 .background(Color(nsColor: .controlBackgroundColor))
                 Divider()
             }
@@ -1015,17 +1092,27 @@ private struct PresentationView: View {
                     SlidePaper(canvas: canvas).id(ObjectIdentifier(canvas))
                         .allowsHitTesting(!workspace.hasDraft && !workspace.previewBusy)
                         .overlay {
-                            if workspace.previewBusy { ProgressView("正在排版…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9)) }
+                            if workspace.showSlideProgress && workspace.previewBusy {
+                                ProgressView("正在排版…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+                            }
+                        }
+                        .task(id: workspace.previewBusy) {
+                            workspace.showSlideProgress = false
+                            guard workspace.previewBusy else { return }
+                            try? await Task.sleep(nanoseconds: 180_000_000)
+                            if !Task.isCancelled { workspace.showSlideProgress = true }
                         }
                     if workspace.hasDraft && !workspace.inspectorVisible {
                         Button("显示右侧栏以处理待应用的修改", action: workspace.toggleInspector)
                             .padding(.vertical, 5)
-                    } else if workspace.panels.toolbar || workspace.hasDraft {
-                        Text(workspace.hasDraft ? "请先应用或取消右侧修改" : "点文字直接编辑 · 拖图片或边框移动 · 拖控制点调整大小")
+                    } else if workspace.hasDraft {
+                        Text("请先应用或取消右侧修改")
                             .font(.caption).foregroundStyle(.secondary)
                             .padding(.vertical, 6)
                     }
                 }
+            } else if workspace.slideOverview, let pdf = workspace.preview {
+                previewGrid(pdf)
             } else {
                 OfficePreview(workspace: workspace, slideIndex: workspace.slidePreviewIndex)
             }
