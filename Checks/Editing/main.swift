@@ -1037,6 +1037,31 @@ func testPDFExports() throws {
         }
         expect(pdf.page(at:1)?.string?.contains("窗口") == true, "second page glyph map")
         if slides {
+            // Compare slide-relative strokes, not screen pixels at the current zoom.
+            let pens = """
+                const root = thumb ? document.querySelector('#slides button>div')?.shadowRoot : document.querySelector('#paper');
+                const lines = [...(root?.querySelectorAll("line[marker-end]") || [])];
+                if (lines.length !== 2) return "missing";
+                const pen = line => [Number(line.getAttribute('stroke-width')), ...line.getAttribute('stroke-dasharray').split(/[ ,]+/).map(Number)];
+                const a = pen(lines[0]), b = pen(lines[1]);
+                return String(b[0] === 2 && b.length === 3 && a.every((x,i)=>Math.abs(x*635-b[i])<0.001));
+                """
+            expect(js(pens, ["thumb":false]) == "true", "mirrored nested group pen and dash lengths")
+            w.toggleSlideOverview()
+            waitFor { js(pens, ["thumb":true]) == "true" }
+            w.toggleSlideOverview()
+            // A giant arrow can leave every string searchable while hiding the text.
+            let page = pdf.page(at:0)!
+            let bitmap = NSBitmapImageRep(data: page.thumbnail(of:NSSize(width:480,height:270), for:.mediaBox).tiffRepresentation!)!
+            var green = 0
+            for y in stride(from:0,to:bitmap.pixelsHigh,by:6) {
+                for x in stride(from:0,to:bitmap.pixelsWide,by:6) {
+                    if let c = bitmap.colorAt(x:x,y:y)?.usingColorSpace(.sRGB), c.greenComponent - c.redComponent > 0.45 {
+                        green += 1
+                    }
+                }
+            }
+            expect(green < bitmap.pixelsHigh * bitmap.pixelsWide / 3600, "PDF arrows do not obscure slide")
             let metrics = #"""
             const svg = document.querySelector('#paper svg'), p = svg.querySelector('[data-edit]');
             const range = document.createRange();range.selectNodeContents(p);
@@ -1050,6 +1075,26 @@ func testPDFExports() throws {
                 let width = Double(js("return String(document.querySelector('#paper svg').getBoundingClientRect().width)"))!
                 expect(abs(width - pdf.page(at:0)!.bounds(for:.mediaBox).width * Double(z)/100) < 1,"slide PDF width")
             }
+            let title = "工作方向目标汇总"
+            expect(pdf.findString(title,withOptions:[]).first?.string == title, "bold CJK literal PDF text, including 工 and 目")
+            w.selectSlide(1)
+            waitFor { !w.previewBusy }
+            let checks = #"""
+            const shape = id=>document.querySelector('#paper [data-pptx-shape-id="'+id+'"]');
+            const short = shape(10).querySelector('span'), long = shape(11).querySelector('span');
+            const rows = span=>{
+                const r = document.createRange(); r.selectNodeContents(span);
+                return new Set([...r.getClientRects()].map(b=>Math.round(b.top))).size;
+            };
+            const line = shape(9).querySelector("line"), m = line.getCTM();
+            const pen = Number(line.getAttribute("stroke-width"))/line.ownerSVGElement.getCTM().a;
+            return String(rows(short)===1 && rows(long)===2 && short.style.fontFamily.includes("微软雅黑") &&
+                Number(long.style.lineHeight)>1 && short.style.opacity==="0.5" && short.style.color==="rgb(34, 51, 68)" &&
+                Math.abs(Math.hypot(m.a,m.b)*pen-2)<0.001 && Math.abs(Math.hypot(m.c,m.d)*pen-2)<0.001);
+            """#
+            expect(js(checks) == "true", "CJK wrap, font, color, alpha and nonuniform arrow scaling")
+            w.selectSlide(0)
+            waitFor { !w.previewBusy }
             w.moveSlide(1)
             expect(!w.canExportPDF && w.save(),"save changed page order before exporting")
             let reordered = try exportedPDF()

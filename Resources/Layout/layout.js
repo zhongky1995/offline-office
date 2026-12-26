@@ -42,6 +42,152 @@ function pageCharacters(page) {
     return [...new Set(page.textContent.match(/[\u2E80-\u2FDF\u3400-\u9FFF\uF900-\uFAFF]/g))].join("");
 }
 
+// DrawingML line weights are absolute. The renderer places the group in
+// child coordinates but writes stroke and dash lengths in slide pixels.
+// Compensate only group transforms, before editor zoom and thumbnail sizing.
+// SVG markers use strokeWidth units, so their arrows follow the corrected pen.
+function restoreGroupStrokes(svg) {
+    const shapes = svg.querySelectorAll("g[transform] [stroke-width]");
+    const cached = new Map();
+    for (const shape of shapes) {
+        const width = Number(shape.getAttribute("stroke-width"));
+        if (!(width > 0) || shape.getAttribute("stroke") === "none" ||
+            shape.closest("defs,foreignObject,marker,clipPath")) continue;
+        const matrix = new DOMMatrix();
+        for (let g = shape.parentElement; g && g !== svg; g = g.parentElement) {
+            if (g.localName !== "g" || !g.hasAttribute("transform")) continue;
+            if (!cached.has(g)) {
+                const transform = new DOMMatrix();
+                // Skip local geometry transforms on paths and presets.
+                const list = g.querySelector(":scope > g[data-pptx-shape-id]") ? g.transform.baseVal : null;
+                for (let i=0;list && i<list.numberOfItems;i++) {
+                    const {a,b,c,d} = list.getItem(i).matrix;
+                    transform.multiplySelf(new DOMMatrix([a,b,c,d,0,0]));
+                }
+                cached.set(g,transform);
+            }
+            matrix.preMultiplySelf(cached.get(g));
+        }
+        const {a,b,c,d} = matrix;
+        const scale = Math.sqrt(Math.abs(a*d-b*c));
+        if (!Number.isFinite(scale) || scale <= 0) continue;
+        // With unequal axes a single pen correction would still stretch
+        // the arrowhead and dashes. Move the endpoints to slide units and
+        // cancel only the linear transform, leaving the origin in place.
+        if (shape.localName === "line" && !shape.hasAttribute("transform") &&
+            (Math.abs(a*a+b*b-c*c-d*d) > 1e-6*scale*scale || Math.abs(a*c+b*d) > 1e-6*scale*scale)) {
+            for (const i of [1,2]) {
+                const x = Number(shape.getAttribute("x"+i)), y = Number(shape.getAttribute("y"+i));
+                shape.setAttribute("x"+i,a*x+c*y);
+                shape.setAttribute("y"+i,b*x+d*y);
+            }
+            shape.setAttribute("transform",matrix.inverse().toString());
+            continue;
+        }
+        if (Math.abs(scale-1) < 1e-6) continue;
+        shape.setAttribute("stroke-width", width / scale);
+        for (const key of ["stroke-dasharray","stroke-dashoffset"]) {
+            const raw = shape.getAttribute(key);
+            if (!raw) continue;
+            const lengths = raw.trim().split(/[\s,]+/).map(Number);
+            if (lengths.every(Number.isFinite)) shape.setAttribute(key, lengths.map(n=>n/scale).join(" "));
+        }
+    }
+}
+
+// The bundled renderer emits the Latin face and RGB but can omit the
+// East Asian face and alpha. Reuse its parsed slide, never unzip twice.
+// Only bind an exact shape + paragraph + run match. Ignore generated bullets.
+function restoreSlideText(svg, slide) {
+    const key = Object.getOwnPropertySymbols(slide).find(k=>k.description === "@office-kit/pptx.slide.document");
+    const doc = key && slide[key]?.root;
+    if (!doc) return;
+    const children = (n, name) => (n?.children || []).filter(c=>c.name?.localName === name);
+    const first = (n, name) => children(n,name)[0];
+    const attr = (n, name) => n?.attrs?.find(a=>a.name.localName === name)?.value;
+    let measure;
+    const shapes = new Map();
+    function collect(group) {
+        for (const shape of children(group,"sp")) {
+            const id = attr(first(first(shape,"nvSpPr"),"cNvPr"),"id");
+            if (id) shapes.set(id,children(first(shape,"txBody"),"p"));
+        }
+        for (const sub of children(group,"grpSp")) collect(sub);
+    }
+    collect(first(first(doc,"cSld"),"spTree"));
+    for (const p of svg.querySelectorAll("foreignObject p[data-pptx-paragraph]")) {
+        const id = p.closest("[data-pptx-shape-id]")?.dataset.pptxShapeId;
+        const source = shapes.get(id)?.[Number(p.dataset.pptxParagraph)];
+        if (!source || first(source,"br") || first(source,"fld")) continue;
+        const runs = children(source,"r").map(r=>({
+            style:first(r,"rPr"), text:first(r,"t")?.children.map(t=>t.data).join("")
+        })).filter(r=>r.text);
+        const spans = [...p.querySelectorAll("span")].filter(s=>s.textContent);
+        if (spans.length === runs.length+1 && spans[0].style.marginRight) spans.shift();
+        if (!runs.length || runs.length !== spans.length || runs.some((r,i)=>r.text !== spans[i].textContent)) continue;
+        for (const [i, {style,text}] of runs.entries()) {
+            const css = spans[i].style;
+            const east = attr(first(style,"ea"),"typeface");
+            const latin = attr(first(style,"latin"),"typeface");
+            if (east && !east.startsWith("+") && east !== latin && /[\u3000-\u9fff\uf900-\ufaff]/.test(text)) {
+                const faces = [latin,east].filter(f=>f && !f.startsWith("+")).map(f=>JSON.stringify(f));
+                css.fontFamily = [...faces,"Calibri","'Helvetica Neue'","Arial","sans-serif"].join(", ");
+            }
+            const color = first(style,"solidFill")?.children.find(c=>c.kind === "element");
+            const alpha = Number(attr(first(color,"alpha"),"val"));
+            if (alpha >= 0 && alpha < 100000 && !css.opacity && !css.color.startsWith("rgba(")) {
+                css.opacity = String(alpha / 100000);
+            }
+        }
+        // Bold fallback glyphs can be fractionally wider than one em in
+        // WebKit. Only tighten a near-exact fit, never force nowrap.
+        if (spans.length !== 1 || !/^[\u3400-\u9fff]{2,24}$/.test(runs[0].text)) continue;
+        const css = spans[0].style, size = parseFloat(css.fontSize);
+        if (Number(css.fontWeight) < 600 || css.letterSpacing || p.style.textIndent || size < 24) continue;
+        const width = Number(p.closest("foreignObject").getAttribute("width"))
+            - (parseFloat(p.style.paddingInlineStart)||0) - (parseFloat(p.style.paddingInlineEnd)||0);
+        const nominal = size * runs[0].text.length;
+        if (!(nominal <= width && nominal >= width * 0.99)) continue;
+        measure ??= document.createElement("canvas").getContext("2d");
+        if (!measure) continue;
+        measure.font = css.fontWeight+" "+css.fontSize+" "+(css.fontFamily || "sans-serif");
+        const over = measure.measureText(runs[0].text).width - width;
+        if (over > 0 && over <= nominal * 0.01) {
+            css.letterSpacing = -(over + 0.25) / runs[0].text.length + "px";
+        }
+    }
+}
+
+// DrawingML percentage leading is relative to a normal line, not the
+// em square. A sub-em CSS line can put adjacent Han glyphs on top of
+// each other. Test the new spacing at slide scale before committing it.
+function fitSlideLeading(svg) {
+    for (const div of svg.querySelectorAll("foreignObject > div")) {
+        const tight = [...div.querySelectorAll("p[data-pptx-paragraph]")].filter(p=>{
+            const height = Number(p.style.lineHeight);
+            return height > 0 && height < 1 && /[\u3400-\u9fff]/.test(p.textContent);
+        });
+        if (!tight.length) continue;
+        const box = div.parentNode, changed = new Map();
+        for (const p of tight) {
+            for (const node of [p,...p.querySelectorAll("span")]) {
+                const height = Number(node.style.lineHeight);
+                if (height > 0 && height < 1) {
+                    changed.set(node,node.style.lineHeight);
+                    node.style.lineHeight = String(Math.max(1.05,height*1.25));
+                }
+            }
+        }
+        const probe = div.cloneNode(true);
+        Object.assign(probe.style,{position:"absolute", visibility:"hidden", whiteSpace:"pre-wrap",
+            width:box.getAttribute("width")+"px", height:"auto"});
+        root.append(probe);
+        const fits = probe.getBoundingClientRect().height <= Number(box.getAttribute("height"));
+        probe.remove();
+        if (!fits) for (const [node,old] of changed) node.style.lineHeight = old;
+    }
+}
+
 function slideArtwork(deck, slide) {
     const markup = Slides.renderSlideToSvg(deck, slide);
     const svg = new DOMParser().parseFromString(markup, "image/svg+xml").documentElement;
@@ -66,7 +212,11 @@ function slideArtwork(deck, slide) {
         box.setAttribute("y", Number(box.getAttribute("y")) + Number(offset[2] || 0));
         div.style.translate = "none";
     }
-    return {page:document.adoptNode(svg), cost:markup.length};
+    document.adoptNode(svg);
+    restoreGroupStrokes(svg);
+    restoreSlideText(svg,slide);
+    fitSlideLeading(svg);
+    return {page:svg, cost:markup.length};
 }
 
 async function showSlide(deck, slide, target = root) {

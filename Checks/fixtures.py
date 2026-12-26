@@ -227,6 +227,35 @@ office("扩展公式.xlsx", "xl/workbook.xml", {
     "xl/tables/table1.xml":"spreadsheetml.table"})
 
 if "--export" in sys.argv:
+    # The two arrows have the same physical pen width. One uses nested
+    # mirrored group coordinates (5 x 127), the other uses slide coordinates.
+    def arrow(identifier, width, height, x=0, y=0):
+        return f'''<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="{identifier}" name="Arrow"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>
+        <p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{width}" cy="{height}"/></a:xfrm>
+        <a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom>
+        <a:ln w="19050"><a:solidFill><a:srgbClr val="11C040"/></a:solidFill>
+        <a:prstDash val="sysDash"/><a:tailEnd type="triangle"/></a:ln></p:spPr></p:cxnSp>'''
+
+    def group(identifier, contents, unit, factor, offset):
+        return f'''<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{identifier}" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+        <p:grpSpPr><a:xfrm flipH="{int(identifier == 4)}"><a:off x="{offset}" y="{offset}"/>
+        <a:ext cx="{2*unit*factor}" cy="{unit*factor}"/><a:chOff x="0" y="0"/>
+        <a:chExt cx="{2*unit}" cy="{unit}"/></a:xfrm></p:grpSpPr>{contents}</p:grpSp>'''
+
+    grouped = group(4, group(5, arrow(6, 3000, 1500), 1500, 127, 0), 190500, 5, 3048000)
+    arrows = grouped + arrow(7, 1905000, 952500, 6000000, 3048000)
+
+    # A very flat group must not squash the pen or stretch the arrowhead.
+    flat = group(8, arrow(9, 3000, 1500), 1500, 635, 2500000).replace('cy="952500"', 'cy="1500"')
+    def bold_title(identifier, text, x):
+        return f"""<p:sp><p:nvSpPr><p:cNvPr id="{identifier}" name="Bold"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="{x}" y="4100000"/><a:ext cx="3050542" cy="1000000"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr marL="12700"><a:lnSpc><a:spcPct val="90000"/></a:lnSpc></a:pPr><a:r><a:rPr lang="zh-CN" sz="2800" b="1">
+        <a:solidFill><a:srgbClr val="223344"><a:alpha val="50000"/></a:srgbClr></a:solidFill>
+        <a:latin typeface="Arial"/><a:ea typeface="微软雅黑"/></a:rPr><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"""
+    extra = flat + bold_title(10, "工作方向目标汇总", 200000) + bold_title(11, "项目工作总结与规划", 5100000)
+
     # Use a single font subset on both printed pages, including a character
     # whose Songti radical cannot be repaired by Unicode normalization.
     for ext in ["xlsx", "pptx"]:
@@ -241,6 +270,9 @@ if "--export" in sys.argv:
                             .replace("</worksheet>",'<rowBreaks><brk id="2" man="1"/></rowBreaks></worksheet>')).encode()
                 elif name.startswith("ppt/slides/slide") and name.endswith(".xml"):
                     data = (data.decode().replace("方案摘要","接口变化，又到付款日。").replace("保留的页面","甲方与乙方  窗口")
+                            .replace("</p:spTree>", arrows + "</p:spTree>")
                             .replace('sz="4000"','sz="2500"')
                             .replace("</a:rPr>",'<a:latin typeface="Songti SC"/><a:ea typeface="Songti SC"/></a:rPr>')).encode()
+                    if name == "ppt/slides/slide2.xml":
+                        data = data.replace(b"</p:spTree>", extra.encode() + b"</p:spTree>")
                 dst.writestr(name,data)

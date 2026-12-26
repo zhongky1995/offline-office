@@ -67,6 +67,31 @@ enum PDFTextMap {
         var pages: [Int]
     }
 
+    // WebKit may draw translucent text inside a Form XObject. Its fonts
+    // need not appear in the page's own resource dictionary.
+    private static func fontDictionaries(_ page: CGPDFDictionaryRef) -> [CGPDFDictionaryRef] {
+        var pending = [page], visited = Set<CGPDFDictionaryRef>()
+        var result = [CGPDFDictionaryRef]()
+        while let item = pending.popLast() {
+            var resources, fonts, objects: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetDictionary(item,"Resources",&resources), let resources,
+                  visited.insert(resources).inserted else { continue }
+            if CGPDFDictionaryGetDictionary(resources,"Font",&fonts), let fonts { result.append(fonts) }
+            guard CGPDFDictionaryGetDictionary(resources,"XObject",&objects), let objects else { continue }
+            CGPDFDictionaryApplyBlock(objects, { _,object,_ in
+                var stream: CGPDFStreamRef?
+                var kind: UnsafePointer<CChar>?
+                if CGPDFObjectGetValue(object,.stream,&stream), let stream,
+                   let form = CGPDFStreamGetDictionary(stream),
+                   CGPDFDictionaryGetName(form,"Subtype",&kind), let kind, String(cString:kind) == "Form" {
+                    pending.append(form)
+                }
+                return true
+            },nil)
+        }
+        return result
+    }
+
     static func repair(_ data: Data, pages: [Characters]) -> Data {
         guard pages.contains(where: { !$0.values.isEmpty }),
               let provider = CGDataProvider(data:data as CFData),
@@ -77,27 +102,26 @@ enum PDFTextMap {
         var uses = [Int:FontUse]()
         for i in pages.indices {
             guard let page = pdf.page(at:i+1), let dictionary = page.dictionary else { continue }
-            var resources, fonts: CGPDFDictionaryRef?
-            guard CGPDFDictionaryGetDictionary(dictionary,"Resources",&resources), let resources,
-                  CGPDFDictionaryGetDictionary(resources,"Font",&fonts), let fonts else { continue }
-            CGPDFDictionaryApplyBlock(fonts, { _,object,_ in
-                var font: CGPDFDictionaryRef?
-                var name: UnsafePointer<CChar>?
-                var stream: CGPDFStreamRef?
-                var format = CGPDFDataFormat.raw
-                guard CGPDFObjectGetValue(object,.dictionary,&font), let font,
-                      CGPDFDictionaryGetName(font,"BaseFont",&name), let name,
-                      CGPDFDictionaryGetStream(font,"ToUnicode",&stream), let stream else { return true }
-                let base = String(cString:name)
-                guard let id = index.maps[base], let suffix = base.split(separator:"+").last,
-                      !suffix.hasPrefix(".") else { return true }
-                if uses[id] != nil {
-                    uses[id]?.pages.append(i)
-                } else if let bytes = CGPDFStreamCopyData(stream,&format) as Data? {
-                    uses[id] = FontUse(name:String(suffix),map:bytes,pages:[i])
-                }
-                return true
-            },nil)
+            for fonts in fontDictionaries(dictionary) {
+                CGPDFDictionaryApplyBlock(fonts, { _,object,_ in
+                    var font: CGPDFDictionaryRef?
+                    var name: UnsafePointer<CChar>?
+                    var stream: CGPDFStreamRef?
+                    var format = CGPDFDataFormat.raw
+                    guard CGPDFObjectGetValue(object,.dictionary,&font), let font,
+                          CGPDFDictionaryGetName(font,"BaseFont",&name), let name,
+                          CGPDFDictionaryGetStream(font,"ToUnicode",&stream), let stream else { return true }
+                    let base = String(cString:name)
+                    guard let id = index.maps[base], let suffix = base.split(separator:"+").last,
+                          !suffix.hasPrefix(".") else { return true }
+                    if uses[id] != nil {
+                        if uses[id]?.pages.last != i { uses[id]?.pages.append(i) }
+                    } else if let bytes = CGPDFStreamCopyData(stream,&format) as Data? {
+                        uses[id] = FontUse(name:String(suffix),map:bytes,pages:[i])
+                    }
+                    return true
+                },nil)
+            }
         }
         var updates = [Int:Data]()
         for (indices, group) in Dictionary(grouping:uses, by:{ $0.value.pages }) {
@@ -122,6 +146,20 @@ enum PDFTextMap {
         let trailer: String
         var maps = [String:Int]()
 
+        private static func fontFields(_ object: Data) -> [Substring]? {
+            var depth = 0
+            var fields: [Substring] = []
+            for token in String(decoding: object, as: UTF8.self).split(whereSeparator: \.isWhitespace) {
+                if token == "<<" { depth += 1 }
+                else if token == ">>" {
+                    depth -= 1
+                    if depth == 0 { return fields }
+                    if depth < 0 { return nil }
+                } else if depth == 1 { fields.append(token) }
+            }
+            return nil
+        }
+
         init?(_ data: Data) {
             guard let start = data.range(of:Data("startxref\n".utf8),options:.backwards)?.lowerBound,
                   let n = String(decoding:data[start...],as:UTF8.self).split(separator:"\n").dropFirst().first,
@@ -141,8 +179,11 @@ enum PDFTextMap {
                 guard let pos = Int(entry.prefix(10)), pos > 0, pos < xref else { continue }
                 let prefix = "\(id) 0 obj\n<< /Type /Font "
                 guard data[pos...].starts(with:prefix.utf8) else { continue }
-                let fields = String(decoding:data[pos..<min(xref,pos+512)],as:UTF8.self)
-                    .prefix(while:{ $0 != ">" }).split(whereSeparator: \.isWhitespace)
+                // Type 1 fonts may put an inline /Encoding dictionary and a
+                // long /Differences array before /ToUnicode. Stopping at the
+                // first ">" truncates the font, leaving bold CJK text broken.
+                guard let end = data.range(of:Data("\nendobj".utf8), in:pos..<min(xref,pos+65536)),
+                      let fields = Self.fontFields(data[pos..<end.lowerBound]) else { continue }
                 guard let font = fields.firstIndex(of:"/BaseFont"), font+1 < fields.count,
                       let ref = fields.firstIndex(of:"/ToUnicode"), ref+3 < fields.count,
                       fields[ref+2] == "0", fields[ref+3] == "R",

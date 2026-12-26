@@ -7,32 +7,32 @@
 <p align="center">在 Mac 上离线处理 Word、Excel、PowerPoint 和 PDF。改完按 <kbd>⌘</kbd> <kbd>S</kbd>，保存当前可编辑文件。</p>
 
 <p align="center">
-  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.12/coffice-0.6.12-macOS-universal.dmg"><strong>下载 coffice 0.6.12 通用版 DMG（5.4 MB）</strong></a>
-  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.12">发布说明与校验值</a>
+  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.14/coffice-0.6.14-macOS-universal.dmg"><strong>下载 coffice 0.6.14 通用版 DMG（5.4 MB）</strong></a>
+  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.14">发布说明与校验值</a>
   · <a href="https://github.com/zhongky1995/offline-office/issues">反馈问题</a>
 </p>
 
 <p align="center">macOS 13+ · Apple 芯片和 Intel · 无需账号 · 无需安装 LibreOffice</p>
 
-**0.6.12 新增 PPTX 缩略图总览和方向键翻页。** 翻页按钮已放大并移到窗口底部中央。想直接找一张图表，按 **⌘2** 查看全部缩略图，单击目标页即可打开。含图演示文稿的打开和翻页速度也有提升。
+**0.6.14 修复了部分 PPTX 中箭头遮住文字、中文标题末字换行的问题。** 如果之前有幻灯片在 coffice 里看不清，升级后直接重新打开原稿即可。若导出的 PDF 里有些汉字看起来正常，却搜不到或复制不对，请用新版从原稿重新导出。
 
-[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [PPT 翻页与总览](#powerpoint-翻页与缩略图) · [导出 PDF](#导出-pdf) · [Word 正文编辑](#word-正文编辑) · [合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
+[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [PPT 翻页与总览](#powerpoint-翻页与缩略图) · [PPT 文字与图形](#pptx-文字与图形) · [导出 PDF](#导出-pdf) · [Word 正文编辑](#word-正文编辑) · [合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
 
 ## 安装与升级
 
-1. [下载 coffice 0.6.12 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.12/coffice-0.6.12-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
+1. [下载 coffice 0.6.14 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.14/coffice-0.6.14-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
 2. 升级前先确认文档已保存，按 **⌘Q** 完全退出旧版 coffice。打开 DMG，将 **coffice.app** 拖到 **Applications（应用程序）**。Finder 询问时选择「替换」。
-3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.12**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
+3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.14**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
 
 > **首次打开**　应用使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256，再参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
 
 <details>
 <summary>如何核对下载文件，或从「本地文档」升级</summary>
 
-若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.12 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.12)上的 SHA-256 比对。若不一致，请勿安装。
+若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.14 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.14)上的 SHA-256 比对。若不一致，请勿安装。
 
 ```sh
-shasum -a 256 ~/Downloads/coffice-0.6.12-macOS-universal.dmg
+shasum -a 256 ~/Downloads/coffice-0.6.14-macOS-universal.dmg
 ```
 
 从「本地文档」升级时，Finder 不会自动替换旧文件名。确认新版工作正常后，可将「应用程序」中的 `本地文档.app` 移到废纸篓。更换应用名称不会影响已有文件。
@@ -86,7 +86,9 @@ shasum -a 256 ~/Downloads/coffice-0.6.12-macOS-universal.dmg
 
 例如，打开 `报价.xlsx`，切到「费用」工作表并筛选出需要的项目。保存后，在「文件」菜单中选「导出当前工作表为 PDF…」，默认文件名是 `报价-费用.pdf`。要发整张表，请先清除筛选，并检查原稿的打印区域。
 
-**PDF 里显示「接口」，复制出来却是「接又」？** 请用新版打开 Office 原稿，重新导出 PDF。coffice 会按原文和字体核对汉字编码，已有 PDF 不会自动修复。图片里的文字不做 OCR。复制多列表格时，阅读器可能按列读取，建议分栏选取。
+**汉字看起来正常，为什么搜索不到？** 有时 PDF 把汉字记成了外形相近的部首。例如，页面上看起来是「工作」，复制出来却是「⼯作」。0.6.14 改进了粗体和半透明文字的编码处理。请用新版打开 Office 原稿，重新导出 PDF，再用原文中的词搜索。已有 PDF 不会自动更新。
+
+图片里的文字不做 OCR。复制多列表格时，阅读器可能按列读取，建议分栏选取。
 
 ### Word 正文编辑
 
@@ -194,7 +196,7 @@ shasum -a 256 ~/Downloads/coffice-0.6.12-macOS-universal.dmg
 
 **想按画面找一页？** 点底部「全部缩略图」或按 **⌘2**。例如，在下面这份虚构的咖啡店月报中，单击第 6 张就能直接查看客流高峰。
 
-![coffice 0.6.12 的缩略图总览，八张幻灯片分两行排列，第 2 张带有绿色选框](docs/images/slides.png)
+![coffice 的缩略图总览，八张幻灯片分两行排列，第 2 张带有绿色选框](docs/images/slides.png)
 
 - **键盘选页**　在总览里用方向键移动绿色选框，按回车打开选中页。只想看看其他页的内容，按 **Esc** 或点「返回单页」即可回到原页。移动选框不会改变页序。
 - **编辑文字**　点文本框中的文字即可输入，按回车结束。编辑时方向键控制光标。右侧栏可以逐段替换文字或换图。
@@ -202,6 +204,17 @@ shasum -a 256 ~/Downloads/coffice-0.6.12-macOS-universal.dmg
 - **分享**　按 **⌘S** 保存修改后，选「文件 → 导出全部幻灯片为 PDF…」。每张幻灯片对应一页静态 PDF。
 
 总览会先加载屏幕附近的缩略图，长文稿快速滚动时，图片可能稍后出现。旧格式 `.ppt` 使用 macOS 快速查看，暂不支持这套总览操作。
+
+### PPTX 文字与图形
+
+打开 `.pptx` 时，单页、缩略图和 PDF 导出使用同一套排版规则。以下调整只影响显示和导出，查看时无需修改或保存原稿。
+
+- **箭头盖住文字或细到看不见**　修正组合图形缩放后线宽、虚线间距和箭头大小的计算，包括多层组合和横纵缩放比例不同的直线。
+- **中文标题的最后一个字被挤到下一行**　分别读取原稿指定的中文和西文字体。如果替代字体让加粗的短标题略微超出文本框，coffice 会微调字距。确实放不下的标题仍会换行。
+- **正文上下两行挤在一起**　对于行距过紧的中文段落，先检查文本框能否容纳调整后的内容。空间足够时才放宽行距。
+- **半透明文字颜色过重**　按原稿中明确指定的透明度显示纯色文字，保留背景透出的效果。
+
+本机缺少原稿字体时，coffice 会使用替代字体，换行仍可能与 PowerPoint 有差异。分享前可按 **⌘2** 浏览整份文稿，再单击文字密集的页面放大核对。
 
 ### PDF 批注与合并
 
@@ -255,7 +268,7 @@ open dist/coffice.app
 ```sh
 ./Checks/run.sh                     # 文件读写、预览、重算、搜索和保存冲突
 ./Checks/run.sh --calculation-only  # 仅测试 Excel 公式重算
-./Checks/editing.sh                 # 旧格式转换、多窗口、原页编辑、PPT 翻页与总览、Excel 和 PPT 的 PDF 导出
+./Checks/editing.sh                 # 旧格式转换、多窗口、原页编辑、PPT 翻页与排版、Excel 和 PPT 的 PDF 导出
 ./Checks/review.sh                  # DOCX 编辑、修订与批注、分页、PDF 中文复制和查找
 ```
 
