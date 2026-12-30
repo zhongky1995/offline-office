@@ -7,32 +7,32 @@
 <p align="center">在 Mac 上离线处理 Word、Excel、PowerPoint 和 PDF。改完按 <kbd>⌘</kbd> <kbd>S</kbd>，保存当前可编辑文件。</p>
 
 <p align="center">
-  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.14/coffice-0.6.14-macOS-universal.dmg"><strong>下载 coffice 0.6.14 通用版 DMG（5.4 MB）</strong></a>
-  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.14">发布说明与校验值</a>
+  <a href="https://github.com/zhongky1995/offline-office/releases/download/v0.6.15/coffice-0.6.15-macOS-universal.dmg"><strong>下载 coffice 0.6.15 通用版 DMG（5.4 MB）</strong></a>
+  · <a href="https://github.com/zhongky1995/offline-office/releases/tag/v0.6.15">发布说明与校验值</a>
   · <a href="https://github.com/zhongky1995/offline-office/issues">反馈问题</a>
 </p>
 
 <p align="center">macOS 13+ · Apple 芯片和 Intel · 无需账号 · 无需安装 LibreOffice</p>
 
-**0.6.14 修复了部分 PPTX 中箭头遮住文字、中文标题末字换行的问题。** 如果之前有幻灯片在 coffice 里看不清，升级后直接重新打开原稿即可。若导出的 PDF 里有些汉字看起来正常，却搜不到或复制不对，请用新版从原稿重新导出。
+**0.6.15 改进了 Excel 长文本显示和冻结滚动。** 标题放不下时，会自动延伸到相邻的空白格，跨过冻结线也能读。冻结多行、多列后，滚动时会复用已经画好的表头和单元格，减少卡顿。
 
-[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [PPT 翻页与总览](#powerpoint-翻页与缩略图) · [PPT 文字与图形](#pptx-文字与图形) · [导出 PDF](#导出-pdf) · [Word 正文编辑](#word-正文编辑) · [合同审阅](#word-合同审阅) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
+[安装与升级](#安装与升级) · [旧版 Office 文件](#旧版-office-文件) · [并排与专注查看](#并排与专注查看) · [PPT 翻页与总览](#powerpoint-翻页与缩略图) · [PPT 文字与图形](#pptx-文字与图形) · [导出 PDF](#导出-pdf) · [Word 正文编辑](#word-正文编辑) · [合同审阅](#word-合同审阅) · [Excel 长文本与冻结](#excel-长文本与冻结) · [Excel 离线公式](#excel-离线公式) · [快捷键](#快捷键)
 
 ## 安装与升级
 
-1. [下载 coffice 0.6.14 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.14/coffice-0.6.14-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
+1. [下载 coffice 0.6.15 通用版](https://github.com/zhongky1995/offline-office/releases/download/v0.6.15/coffice-0.6.15-macOS-universal.dmg)。Apple 芯片和 Intel Mac 使用同一个 `.dmg`，无需编译。
 2. 升级前先确认文档已保存，按 **⌘Q** 完全退出旧版 coffice。打开 DMG，将 **coffice.app** 拖到 **Applications（应用程序）**。Finder 询问时选择「替换」。
-3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.14**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
+3. 推出磁盘映像，从「应用程序」启动 coffice，确认左下角显示 **coffice 0.6.15**。按 **⌘O** 选择文件，或把文件拖进窗口。按 **⌘Z** 撤销，按 **⌘S** 保存当前可编辑文件。
 
 > **首次打开**　应用使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对下载来源和 SHA-256，再参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
 
 <details>
 <summary>如何核对下载文件，或从「本地文档」升级</summary>
 
-若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.14 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.14)上的 SHA-256 比对。若不一致，请勿安装。
+若文件保存在默认的「下载」目录，可在终端运行以下命令，将结果与 [0.6.15 发布页](https://github.com/zhongky1995/offline-office/releases/tag/v0.6.15)上的 SHA-256 比对。若不一致，请勿安装。
 
 ```sh
-shasum -a 256 ~/Downloads/coffice-0.6.14-macOS-universal.dmg
+shasum -a 256 ~/Downloads/coffice-0.6.15-macOS-universal.dmg
 ```
 
 从「本地文档」升级时，Finder 不会自动替换旧文件名。确认新版工作正常后，可将「应用程序」中的 `本地文档.app` 移到废纸篓。更换应用名称不会影响已有文件。
@@ -129,6 +129,16 @@ shasum -a 256 ~/Downloads/coffice-0.6.14-macOS-universal.dmg
 
 文档对比要求两份 DOCX 都没有待处理的修订，合计最多 6,000 段。对比范围是正文及同结构表格中的文字，结果沿用原稿版式。不比较图片、格式、批注和页眉页脚。移动、格式修订、表格结构、跨段修改及嵌套标记支持有限。已验证离线保存与重开，尚未在 Microsoft Word 中实机验证。复杂合同建议在 Word 中核对后再定稿。
 
+### Excel 长文本与冻结
+
+打开 `.xlsx` 后，未开启自动换行的长文本会借用相邻空白格显示。即使空白格已有底色，仍可显示文字。这个效果只影响网格显示，不改变列宽、单元格内容或合并状态。
+
+例如，在 `B2` 输入左对齐的「门店年度销售与库存计划」，让右侧几格保持空白。把 B、C 两列调窄一些，再选中 `D7`，在「冻结」菜单中点「按 D7 冻结…」，即可固定前 6 行和 A 至 C 列。标题可以跨过 C、D 列之间的冻结线。横向滚动时，遇到移入视野的数据，标题会收回。
+
+- **在旁边填数据**　单击 `C2` 仍然选中 `C2`。输入内容并提交后，`B2` 的文字会收回。按 **⌘Z** 撤销，空白区域恢复后，标题会重新展开。
+- **空白的判断**　数字 `0`、结果为空字符串的公式和合并单元格都会挡住文字。文字也不会跨过隐藏列或跳到另一组未连续显示的列。
+- **需要把文字留在格内**　开启「自动换行」即可。含手动换行的文字、数字和日期也按原单元格宽度显示。空间不足时，点选单元格可在右侧查看完整内容。
+
 ### Excel · 从核对数据到做表头
 
 ![coffice 在咖啡店月报中跨工作表搜索拿铁，右侧按工作表和单元格列出匹配结果](docs/images/search.png)
@@ -149,7 +159,7 @@ shasum -a 256 ~/Downloads/coffice-0.6.14-macOS-universal.dmg
 | 整理数据 | 选表头后用「筛选」按值查看。清除筛选后，可在「排序与行列」中排序或增删行列 |
 | 查看分页 | 点「版式预览」检查当前工作表，点「导出 PDF…」保存预览结果，或点「返回网格」继续编辑 |
 
-**列宽和分页**　新版统一了网格、冻结区和打印页的列宽换算与文字换行方式。同样的缩放比例下，部分列看起来会比旧版窄。自动分页时会尽量把放得下的合并表头放在同一页，原稿指定的手动分页符优先。
+**列宽和分页**　网格和打印页使用相同的列宽换算。导出 PDF 前，请在「版式预览」中核对长标题、打印区域和分页位置。自动分页时会尽量把放得下的合并表头放在同一页，原稿指定的手动分页符优先。
 
 **格式刷只改样式。** 字体、颜色、填充、边框、对齐、换行和数字格式会一起复制，目标格的值和公式保持不变。可在同一工作簿内跨表使用，自动跳过隐藏行列。每次松开鼠标算一次操作，按 **⌘Z** 可撤销整次。暂不支持跨文件刷格式，也不会复制条件格式规则、合并关系、行高或列宽。
 
@@ -268,7 +278,7 @@ open dist/coffice.app
 ```sh
 ./Checks/run.sh                     # 文件读写、预览、重算、搜索和保存冲突
 ./Checks/run.sh --calculation-only  # 仅测试 Excel 公式重算
-./Checks/editing.sh                 # 旧格式转换、多窗口、原页编辑、PPT 翻页与排版、Excel 和 PPT 的 PDF 导出
+./Checks/editing.sh                 # 旧格式转换、多窗口、原页编辑、Excel 跨格显示与冻结、PPT 翻页、PDF 导出
 ./Checks/review.sh                  # DOCX 编辑、修订与批注、分页、PDF 中文复制和查找
 ```
 

@@ -825,6 +825,21 @@ final class Worksheet {
         styles.numberFormat(cellStyle(address).number)
     }
 
+    // A styled empty cell can receive overflow. A formula returning an
+    // empty string still owns its space, as do numeric and error cells.
+    func isBlankForOverflow(_ address: CellAddress) -> Bool {
+        guard let cell = cells[address] else { return true }
+        guard cell.child("f") == nil else { return false }
+        if cell.child("v") == nil && cell.child("is") == nil { return true }
+        let value = contents(cell)
+        return value.text.isEmpty && value.restriction == nil
+    }
+
+    func hasGridText(_ address: CellAddress) -> Bool {
+        guard let kind = cells[address]?.attr("t") else { return false }
+        return kind == "s" || kind == "str" || kind == "inlineStr"
+    }
+
     func gridDisplay(_ address: CellAddress, style: SheetCellStyle) -> (text: String, rightAligned: Bool) {
         let cell = cells[address]
         let value = contents(cell)

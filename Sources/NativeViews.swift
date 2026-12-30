@@ -258,8 +258,21 @@ struct SheetGrid: NSViewRepresentable {
             clip.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged),
                 name: NSView.boundsDidChangeNotification, object: clip)
-            NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged),
+            NotificationCenter.default.addObserver(self, selector: #selector(columnResized),
                 name: NSTableView.columnDidResizeNotification, object: self)
+        }
+
+        private var lastHeaderX: CGFloat?
+
+        @objc private func columnResized() {
+            guard !updating else { return }
+            invalidateGrid(layout:true)
+            viewportChanged()
+        }
+
+        func invalidateGrid(layout: Bool) {
+            if layout { lastHeaderX = nil }
+            surface.invalidate(layout:layout)
         }
 
         @objc func viewportChanged() {
@@ -269,7 +282,10 @@ struct SheetGrid: NSViewRepresentable {
                abs(clip.bounds.minX - visibleRect.minX) > 0.25 {
                 clip.scroll(to: NSPoint(x: visibleRect.minX, y: clip.bounds.minY))
             }
-            headerView?.needsDisplay = true
+            if lastHeaderX != visibleRect.minX {
+                lastHeaderX = visibleRect.minX
+                headerView?.needsDisplay = true
+            }
             if !sheet.frozen.isEmpty || !sheet.merges.isEmpty {
                 showSelection()
                 refreshEditor()
@@ -334,7 +350,10 @@ struct SheetGrid: NSViewRepresentable {
             if commit, let result { workspace?.fillCells(result, repeatOnly: repeatOnly) }
         }
 
-        private var editorField: NSTextField?
+        private var editorField: NSTextField? {
+            didSet { surface.needsDisplay = true }
+        }
+        var editingAddress: CellAddress? { editorField == nil ? nil : workspace?.address }
         private var editID: UUID?
         private var workspace: Workspace? { handler?.workspace }
 
@@ -706,7 +725,13 @@ struct SheetGrid: NSViewRepresentable {
             if rowMappingChanged || previousFreeze.rows != frozen.rows {
                 frozenRowCount = rowIndex(before: frozen.rows + 1)
             }
-            if changesInColumns || rowMappingChanged || currentRevision != workspace.revision || scaleChanged {
+            let reload = changesInColumns || rowMappingChanged || currentRevision != workspace.revision || scaleChanged
+            if reload || layoutChanged || previousFreeze != frozen {
+                table.invalidateGrid(layout:true)
+            } else if rangeChanged || cellChanged {
+                table.invalidateGrid(layout:false)
+            }
+            if reload {
                 currentRevision = workspace.revision
                 table.reloadData()
             } else if rangeChanged || cellChanged {
@@ -782,6 +807,7 @@ struct SheetGrid: NSViewRepresentable {
             guard let changed = row ?? previous else { return }
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0
+                table.invalidateGrid(layout:true)
                 table.noteHeightOfRows(withIndexesChanged: IndexSet(integer: changed))
                 table.viewportChanged()
             }
@@ -803,6 +829,12 @@ struct SheetGrid: NSViewRepresentable {
             guard let column else { return nil }
             let id = NSUserInterfaceItemIdentifier("grid-cell")
             let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? GridLabel) ?? GridLabel()
+            // Keep expensive text layout out of the horizontal scrolling
+            // path. NSTableView recycles these views with the visible rows.
+            if !cell.wantsLayer {
+                cell.wantsLayer = true
+                cell.layerContentsRedrawPolicy = .onSetNeedsDisplay
+            }
             cell.identifier = id
             let number = visibleRows?[row] ?? row + 1
             if let columnNumber = Int(column.identifier.rawValue), let currentWorksheet {
@@ -869,15 +901,15 @@ struct SheetGrid: NSViewRepresentable {
         }
     }
 
-    final class GridLabel: NSView {
+    final class GridLabel: GridBacking {
         override var isFlipped: Bool { true }
         private var text = ""
         private var numeric = false
         private var style = SheetCellStyle()
         private var zoom: CGFloat = 1
         private var header = false
-        var selected = false { didSet { if oldValue != selected { needsDisplay = true } } }
-        var inRange = false { didSet { if oldValue != inRange { needsDisplay = true } } }
+        var selected = false { didSet { if oldValue != selected { invalidate() } } }
+        var inRange = false { didSet { if oldValue != inRange { invalidate() } } }
 
         func configure(_ text: String, label description: String, selected: Bool, header: Bool,
                        style: SheetCellStyle, rightAligned: Bool, scale: CGFloat) {
@@ -891,7 +923,17 @@ struct SheetGrid: NSViewRepresentable {
             setAccessibilityRole(.staticText)
             setAccessibilityLabel(description + (text.isEmpty ? "，空白" : "，" + text))
             setAccessibilityValue(text)
-            needsDisplay = true
+            invalidate()
+        }
+
+        override func updateLayer() {
+            // Empty, undecorated cells need no per-cell bitmap.
+            if text.isEmpty && !header && !selected && !inRange && style.edges.isEmpty, let layer {
+                layer.contents = nil
+                layer.backgroundColor = (style.fill ?? .white).cgColor
+            } else {
+                super.updateLayer()
+            }
         }
 
         static func drawBox(_ bounds: NSRect, style: SheetCellStyle, header: Bool, zoom: CGFloat, flipped: Bool) {

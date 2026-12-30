@@ -641,6 +641,53 @@ func testGridPanes() throws {
            "oversized panes leave a scrollable viewport")
     w.setFreeze(.none)
     expect(w.sheet!.frozen.isEmpty, "unfreeze")
+    // Text can cross the split, but the adjacent cells remain independent.
+    w.selectCell(cell("B8"))
+    let title = "年度项目进度汇总和阶段交付工作安排"
+    w.typeInCell(title)
+    expect(w.finishCellEdit(), "enter overflowing text")
+    w.selectCell(cell("C8"))
+    w.formatCells(.fill("F0FDF4"))
+    w.selectCell(cell("D9"))
+    w.freezeAtSelection()
+    pause()
+    scroll(0,0)
+    guard let surface = clip.subviews.compactMap({ $0 as? SheetGrid.GridSurface }).first else {
+        fatalError("missing frozen surface")
+    }
+    func span() -> SheetGrid.TextSpan? {
+        surface.spans.spans(6,in:table,sheet:w.sheet!,zoom:1).first { $0.column == 2 }
+    }
+    let split = SheetGrid.PaneGeometry(table)
+    let c8 = table.frameOfCell(atColumn:3,row:6)
+    let d8 = table.frameOfCell(atColumn:4,row:6)
+    expect(span()?.box.maxX == d8.maxX && d8.maxX > split.width, "styled blank and overflow beyond frozen columns, stop at hidden E")
+    expect(surface.spans.spans(7,in:table,sheet:w.sheet!,zoom:1).isEmpty, "explicit multiline text stays in its cell")
+    click(c8.midX + split.viewport.minX, c8.midY + split.viewport.minY)
+    expect(w.address == cell("C8") && read("C8").isEmpty && read("B8") == title, "overflow does not merge cells")
+    w.typeInCell("0")
+    expect(w.finishCellEdit(), "enter zero in neighbour")
+    pause()
+    expect(span() == nil, "zero blocks overflow")
+    w.undo()
+    pause()
+    expect(span()?.box.maxX == d8.maxX, "undo clears cached overflow layout")
+    w.selectCell(cell("C8"))
+    w.typeInCell("=\"\"")
+    expect(w.finishCellEdit(), "empty-string formula")
+    ready()
+    pause()
+    expect(span() == nil, "blank formula is occupied")
+    w.selectCell(cell("C8"))
+    w.clearCells()
+    w.selectCell(cell("B8"))
+    w.formatCells(.wrap(true))
+    pause()
+    expect(span() == nil, "wrapped text stays inside original cell")
+    w.formatCells(.wrap(false))
+    w.setFreeze(.none)
+    pause()
+    expect(span()?.box.maxX == d8.maxX, "overflow with no frozen panes")
     w.closeFileWithoutPrompt()
     w.window = nil
     win.contentView = nil
